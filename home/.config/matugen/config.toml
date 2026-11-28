@@ -1,0 +1,6 @@
+[config]
+
+[templates.theme]
+input_path = "__HOME__/.config/matugen/templates/colors.conf"
+output_path = "__HOME__/.config/theme/colors.conf"
+post_hook = "__HOME__/.local/bin/apply-theme.sh"

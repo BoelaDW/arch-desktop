@@ -1,0 +1,35 @@
+# "temeraire" -- built around Turner, The Fighting Temeraire (1839, National Gallery). A ghostly ship
+# towed into a blazing sunset over a cool, still river at dusk.
+mode = "dark"
+
+accent = "#ef8c3c"
+secondary = "#79acb4"
+tertiary = "#f1c462"
+selection = "#2c3640"
+muted = "#4b5661"
+
+background = "#13191e"
+dark_background = "#0e1317"
+darker_background = "#0a0d10"
+lighter_background = "#212a31"
+
+foreground = "#ebdfc6"
+dark_foreground = "#87939c"
+light_foreground = "#cbc5b5"
+bright_foreground = "#f8eed8"
+
+red = "#e3633f"
+yellow = "#f1c462"
+orange = "#ef8c3c"
+green = "#9fb07c"
+cyan = "#79acb4"
+blue = "#7397bc"
+magenta = "#cc8d8b"
+brown = "#6e4a2c"
+
+bright_red = "#f0876a"
+bright_yellow = "#f7d98e"
+bright_green = "#bccb9b"
+bright_cyan = "#9ec7cd"
+bright_blue = "#98b5d2"
+bright_magenta = "#e0abaa"

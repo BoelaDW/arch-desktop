@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Build ~/.local/share/icons/Papirus-Themed: Papirus folder icons recoloured
+to the current theme accent. Every other icon is inherited from Papirus or
+Papirus-Dark, so this only holds the folder (places) icons.
+
+Usage: theme-folder-icons <accent-hex> <light|dark>
+Called by apply-theme.sh; skips the rebuild if nothing changed.
+
+Papirus' blue folders are drawn from three fixed colours (front, back,
+symbol). We swap each one for the accent at a matching darkness.
+"""
+import os, re, shutil, sys
+from pathlib import Path
+
+SRC = Path("/usr/share/icons")
+DEST = Path.home() / ".local/share/icons/Papirus-Themed"
+BLUE = {"#5294e2": 1.0, "#4877b1": 0.80, "#1d344f": 0.32}  # colour -> brightness factor
+
+
+def shade(hexc, f):
+    r, g, b = (int(hexc[i:i + 2], 16) for i in (1, 3, 5))
+    return "#%02x%02x%02x" % tuple(min(255, round(c * f)) for c in (r, g, b))
+
+
+def main():
+    accent, mode = sys.argv[1].lower(), sys.argv[2]
+    if not re.fullmatch(r"#[0-9a-f]{6}", accent):
+        sys.exit(f"bad colour {accent!r}")
+    base = "Papirus" if mode == "light" else "Papirus-Dark"
+    if not (SRC / base).is_dir():
+        sys.exit(f"{base} icon theme not installed")
+
+    stamp = f"{accent} {base}\n"
+    if (DEST / ".stamp").is_file() and (DEST / ".stamp").read_text() == stamp:
+        return
+
+    swap = {k: shade(accent, f) for k, f in BLUE.items()}
+    pat = re.compile("|".join(swap), re.I)
+
+    tmp = DEST.with_name(DEST.name + ".tmp")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+
+    for size in sorted(os.listdir(SRC / base)):
+        places = SRC / base / size / "places"
+        if "@" in size or not places.is_dir():
+            continue                     # @2x dirs are symlinks to the 1x ones
+        out = tmp / size / "places"
+        for entry in places.iterdir():
+            real = entry.resolve().name  # folder.svg -> folder-blue.svg, etc.
+            if "-blue" not in real or "bluegrey" in real:
+                continue
+            out.mkdir(parents=True, exist_ok=True)
+            svg = entry.resolve().read_text()
+            (out / entry.name).write_text(pat.sub(lambda m: swap[m[0].lower()], svg))
+        if (tmp / size).is_dir() and os.path.lexists(SRC / base / f"{size}@2x"):
+            (tmp / f"{size}@2x").symlink_to(size)
+
+    # Reuse the parent's directory list so GTK knows each dir's size/scale.
+    index = (SRC / base / "index.theme").read_text()
+    index = re.sub(r"(?m)^Name=.*$", "Name=Papirus-Themed", index, count=1)
+    index = re.sub(r"(?m)^Inherits=.*$", f"Inherits={base},hicolor", index, count=1)
+    (tmp / "index.theme").write_text(index)
+    (tmp / ".stamp").write_text(stamp)
+
+    shutil.rmtree(DEST, ignore_errors=True)
+    tmp.rename(DEST)
+
+
+if __name__ == "__main__":
+    main()

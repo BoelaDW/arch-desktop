@@ -1,0 +1,34 @@
+# "Phaeton" -- built around Rubens, The Fall of Phaeton (c. 1604-08,
+# National Gallery of Art, public domain). Smoky umber storm clouds,
+# Apollo's gilded sun-rays, vermilion drapery, slate-blue sky, cold teal sea.
+mode = "dark"
+
+accent = "#d8a54e"
+selection = "#3b3229"
+muted = "#5e5347"
+
+background = "#1b1713"
+dark_background = "#14110e"
+darker_background = "#0e0c0a"
+lighter_background = "#2a241e"
+
+foreground = "#e2d4b7"
+dark_foreground = "#8c7f6a"
+light_foreground = "#c9bb9d"
+bright_foreground = "#f3e7ca"
+
+red = "#d4614a"
+yellow = "#d8a54e"
+orange = "#dc7a3c"
+green = "#9aa05e"
+cyan = "#7fa29d"
+blue = "#7189a6"
+magenta = "#b9727a"
+brown = "#6b4a2f"
+
+bright_red = "#e57a5f"
+bright_yellow = "#efc77d"
+bright_green = "#b6bb7c"
+bright_cyan = "#a3c3bd"
+bright_blue = "#93aac4"
+bright_magenta = "#d3949a"

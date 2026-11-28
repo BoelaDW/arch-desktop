@@ -1,0 +1,979 @@
+#!/usr/bin/env python3
+"""
+toolbox - a searchable menu of every command you have installed.
+
+  toolbox            the menu (SUPER+T opens it in a floating window)
+  toolbox --plain    same menu, no animations
+  toolbox --list     print everything as plain text and exit
+
+Pulls from four places: pacman packages you installed yourself (official
+repos + AUR), your own scripts in ~/.local/bin, uv tools and global npm
+packages. Shows what each one is, which commands it gives you, when it was
+installed and how often it appears in your bash history.
+
+Type to search. Enter shows a tool's help inside the menu (it runs
+`cmd --help` for packages, and shows the script itself for your own tools,
+since many of those open menus instead of printing help).
+"""
+import argparse
+import collections
+import curses
+import glob
+import json
+import os
+import random
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import unicodedata
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+try:  # colours from ~/.config/theme/colors.conf, shared by all my TUIs
+    import theme_tui
+except ImportError:
+    theme_tui = None
+
+HOME = os.path.expanduser("~")
+LOCAL_BIN = os.path.join(HOME, ".local/bin")
+PAC_LOCAL = "/var/lib/pacman/local"
+UV_TOOLS = os.path.join(HOME, ".local/share/uv/tools")
+HISTORY = os.path.join(HOME, ".bash_history")
+
+BANNER = [
+    "╺┳╸┏━┓┏━┓╻  ┏┓ ┏━┓╻ ╻",
+    " ┃ ┃ ┃┃ ┃┃  ┣┻┓┃ ┃┏╋┛",
+    " ╹ ┗━┛┗━┛┗━╸┗━┛┗━┛╹ ╹",
+]
+NOISE = "░▒▓<>/\\|*+#%=~"
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+ICON = {"cli": "", "tui": "", "gui": "", "none": "", "script": ""}
+BADGE = {"mine": ("mine", "magenta"), "pacman": ("pkg", "blue"), "aur": ("aur", "yellow"),
+         "uv": ("uv", "green"), "npm": ("npm", "red"), "dep": ("dep", "dim")}
+TABS = [("all", "everything you installed"), ("mine", "your scripts"), ("pacman", "repo packages"),
+        ("aur", "AUR packages"), ("uv/npm", "python + node tools"), ("unused", "never in your history"),
+        ("+deps", "also packages pulled in as dependencies")]
+SHOW = [("terminal", {"cli", "tui", "script"}), ("+gui", {"cli", "tui", "script", "gui"}),
+        ("everything", {"cli", "tui", "script", "gui", "none"})]
+SORTS = ["name", "most used", "newest"]
+SHELL_WORDS = {"sudo", "env", "time", "exec", "nohup", "command", "builtin", "doas", "watch", "xargs"}
+
+
+# ── helpers ─────────────────────────────────────────────────────────────────
+
+def cwidth(c):
+    if unicodedata.combining(c):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def swidth(s):
+    return sum(cwidth(c) for c in s)
+
+
+def fit(s, w):
+    if w <= 0:
+        return ""
+    if swidth(s) <= w:
+        return s
+    out, used = [], 0
+    for c in s:
+        cw = cwidth(c)
+        if used + cw > w - 1:
+            break
+        out.append(c)
+        used += cw
+    return "".join(out) + "…"
+
+
+def human(n):
+    n = float(n or 0)
+    for u in "BKMGT":
+        if n < 1024 or u == "T":
+            return f"{n:.0f}{u}" if u == "B" else (f"{n:.1f}{u}" if n < 10 else f"{n:.0f}{u}")
+        n /= 1024
+
+
+def ago(t):
+    if not t:
+        return ""
+    d = (time.time() - t) / 86400
+    if d < 1:
+        return "today"
+    if d < 14:
+        return f"{d:.0f} days ago"
+    if d < 60:
+        return f"{d / 7:.0f} weeks ago"
+    if d < 730:
+        return f"{d / 30.4:.0f} months ago"
+    return f"{d / 365:.1f} years ago"
+
+
+def tilde(p):
+    return "~" + p[len(HOME):] if p.startswith(HOME) else p
+
+
+class Tool:
+    __slots__ = ("name", "source", "desc", "cmds", "installed", "size", "kind", "url",
+                 "version", "path", "header", "uses")
+
+    def __init__(self, name, source, desc="", cmds=(), kind="cli"):
+        self.name, self.source, self.desc = name, source, desc
+        self.cmds = list(cmds)
+        self.kind = kind
+        self.installed = self.size = 0
+        self.url = self.version = self.path = ""
+        self.header = []
+        self.uses = 0
+
+    @property
+    def main_cmd(self):
+        if self.path:
+            return self.path
+        if self.name in self.cmds:
+            return self.name
+        return self.cmds[0] if self.cmds else ""
+
+
+# ── gathering ───────────────────────────────────────────────────────────────
+
+def read_sections(path):
+    out, key = {}, None
+    try:
+        with open(path, errors="replace") as f:
+            for line in f:
+                line = line.rstrip("\n")
+                if line.startswith("%") and line.endswith("%"):
+                    key = line[1:-1]
+                    out[key] = []
+                elif line and key:
+                    out[key].append(line)
+    except OSError:
+        pass
+    return out
+
+
+def desktop_terminal(path):
+    try:
+        with open("/" + path, errors="replace") as f:
+            txt = f.read()
+    except OSError:
+        return None
+    if re.search(r"^NoDisplay=true", txt, re.M):
+        return None
+    return bool(re.search(r"^Terminal=true", txt, re.M))
+
+
+def gather_pacman():
+    try:
+        foreign = set(subprocess.run(["pacman", "-Qmq"], capture_output=True, text=True,
+                                     timeout=20).stdout.split())
+    except Exception:
+        foreign = set()
+    tools = []
+    for d in os.listdir(PAC_LOCAL):
+        base = os.path.join(PAC_LOCAL, d)
+        if not os.path.isdir(base):
+            continue
+        desc = read_sections(os.path.join(base, "desc"))
+        if "NAME" not in desc:
+            continue
+        name = desc["NAME"][0]
+        files = read_sections(os.path.join(base, "files")).get("FILES", [])
+        bins = [os.path.basename(f) for f in files
+                if f.startswith("usr/bin/") and not f.endswith("/")]
+        apps = [f for f in files if f.startswith("usr/share/applications/") and f.endswith(".desktop")]
+        kinds = [k for k in (desktop_terminal(a) for a in apps) if k is not None]
+        if not bins:
+            kind = "none"
+        elif any(k is False for k in kinds):
+            kind = "gui"
+        elif any(kinds):
+            kind = "tui"
+        else:
+            kind = "cli"
+        explicit = desc.get("REASON", ["0"])[0] != "1"
+        src = ("aur" if name in foreign else "pacman") if explicit else "dep"
+        t = Tool(name, src, (desc.get("DESC") or [""])[0], sorted(bins), kind)
+        t.installed = int((desc.get("INSTALLDATE") or ["0"])[0])
+        t.size = int((desc.get("SIZE") or ["0"])[0])
+        t.url = (desc.get("URL") or [""])[0]
+        t.version = (desc.get("VERSION") or [""])[0]
+        tools.append(t)
+    return tools
+
+
+def script_header(path):
+    """The comment block (or docstring) a script opens with."""
+    try:
+        with open(path, errors="replace") as f:
+            head = [next(f, "") for _ in range(60)]
+    except OSError:
+        return []
+    lines = [l.rstrip("\n") for l in head]
+    if lines and lines[0].startswith("#!"):
+        lines = lines[1:]
+    while lines and not lines[0].strip():
+        lines = lines[1:]
+    out = []
+    if lines and lines[0].lstrip().startswith(('"""', "'''")):
+        q = lines[0].strip()[:3]
+        first = lines[0].strip()[3:]
+        if first.endswith(q):
+            return [first[:-3]]
+        if first:
+            out.append(first)
+        for l in lines[1:]:
+            if q in l:
+                out.append(l.split(q)[0])
+                break
+            out.append(l)
+    else:
+        for l in lines:
+            s = l.strip()
+            if not s.startswith("#"):
+                break
+            if "-*-" in s or s.startswith("#!"):
+                continue
+            out.append(s[1:][1:] if s.startswith("# ") else s[1:])
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def one_liner(header, name):
+    para = []
+    for l in header:
+        s = l.strip()
+        if not s:
+            if para:
+                break
+            continue
+        para.append(s)
+    if not para:
+        return ""
+    s = re.sub(rf"^{re.escape(name)}\s*[-:—]\s*", "", " ".join(para))
+    s = re.split(r"(?<=[.!?])\s", s, maxsplit=1)[0].rstrip(".")
+    return s[:1].upper() + s[1:]
+
+
+def gather_local(uv_bins):
+    tools = []
+    try:
+        names = sorted(os.listdir(LOCAL_BIN))
+    except OSError:
+        return tools
+    for n in names:
+        p = os.path.join(LOCAL_BIN, n)
+        if n.startswith(".") or n == "__pycache__" or n.endswith((".bak", ".orig", ".old")) or ".bak" in n:
+            continue
+        if os.path.isdir(p) or not os.access(p, os.X_OK):
+            continue
+        if n in uv_bins:
+            continue
+        if os.path.islink(p):
+            tgt = os.path.realpath(p)
+            if tgt.startswith(UV_TOOLS):
+                continue
+            t = Tool(n, "mine", f"link → {tilde(tgt)}", [n], "script")
+            t.path = p
+            t.header = [f"A link to {tilde(tgt)}"]
+        else:
+            hdr = script_header(p)
+            t = Tool(n, "mine", one_liner(hdr, n) or "(no description at the top of the file)", [n], "script")
+            t.path, t.header = p, hdr
+        try:
+            t.installed = os.stat(p).st_mtime
+            t.size = os.path.getsize(os.path.realpath(p))
+        except OSError:
+            pass
+        tools.append(t)
+    return tools
+
+
+def gather_uv():
+    tools, bins = [], set()
+    try:
+        out = subprocess.run(["uv", "tool", "list"], capture_output=True, text=True, timeout=20).stdout
+    except Exception:
+        return tools, bins
+    cur = None
+    for line in out.splitlines():
+        m = re.match(r"^(\S+) v(\S+)", line)
+        if m:
+            cur = Tool(m[1], "uv", "", [], "cli")
+            cur.version = m[2]
+            meta = glob.glob(os.path.join(UV_TOOLS, m[1], "lib/python*/site-packages",
+                                          re.sub(r"[-.]", "_", m[1]) + "-*.dist-info/METADATA"))
+            if meta:
+                try:
+                    with open(meta[0], errors="replace") as f:
+                        for l in f:
+                            if l.startswith("Summary:"):
+                                cur.desc = l.split(":", 1)[1].strip()
+                            if l.startswith("Home-page:") or (l.startswith("Project-URL:") and not cur.url):
+                                cur.url = l.split(":", 1)[1].split(",")[-1].strip()
+                            if not l.strip():
+                                break
+                    cur.installed = os.stat(meta[0]).st_mtime
+                except OSError:
+                    pass
+            tools.append(cur)
+        elif line.startswith("- ") and cur:
+            b = line[2:].split()[0]
+            cur.cmds.append(b)
+            bins.add(b)
+    return tools, bins
+
+
+def gather_npm():
+    tools = []
+    try:
+        root = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True, timeout=20).stdout.strip()
+    except Exception:
+        return tools
+    for pj in glob.glob(os.path.join(root, "*/package.json")) + glob.glob(os.path.join(root, "@*/*/package.json")):
+        try:
+            with open(pj) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        name = d.get("name", "")
+        if name in ("npm", "corepack"):
+            continue
+        b = d.get("bin") or {}
+        cmds = [name.split("/")[-1]] if isinstance(b, str) else sorted(b)
+        t = Tool(name, "npm", d.get("description", ""), cmds, "cli" if cmds else "none")
+        t.version = d.get("version", "")
+        t.installed = os.stat(pj).st_mtime
+        tools.append(t)
+    return tools
+
+
+def history_counts():
+    c = collections.Counter()
+    try:
+        with open(HISTORY, errors="replace") as f:
+            for line in f:
+                if line.startswith("#"):
+                    continue
+                for part in re.split(r"\|\||&&|[|;]|\$\(|`", line):
+                    for w in part.split():
+                        if "=" in w and not w.startswith(("=", "-")):
+                            continue  # FOO=bar cmd
+                        if w in SHELL_WORDS or w.startswith("-"):
+                            continue
+                        c[os.path.basename(w.strip("()"))] += 1
+                        break
+    except OSError:
+        pass
+    return c
+
+
+def gather(progress):
+    progress["step"] = "uv tools"
+    uv, uv_bins = gather_uv()
+    progress["step"] = "pacman database"
+    pac = gather_pacman()
+    progress["step"] = "~/.local/bin"
+    mine = gather_local(uv_bins)
+    progress["step"] = "npm"
+    npm = gather_npm()
+    progress["step"] = "bash history"
+    hist = history_counts()
+    tools = mine + uv + npm + pac
+    for t in tools:
+        t.uses = sum(hist.get(c, 0) for c in t.cmds) or hist.get(t.name, 0)
+    progress["step"] = "done"
+    return tools
+
+
+# ── searching ───────────────────────────────────────────────────────────────
+
+def score(t, words):
+    total = 0
+    name = t.name.lower()
+    cmds = " ".join(t.cmds).lower()
+    desc = t.desc.lower()
+    for w in words:
+        if name == w:
+            s = 120
+        elif name.startswith(w):
+            s = 100
+        elif w in name:
+            s = 80
+        elif re.search(rf"\b{re.escape(w)}", cmds):
+            s = 70
+        elif w in cmds:
+            s = 50
+        elif re.search(rf"\b{re.escape(w)}", desc):
+            s = 35
+        elif w in desc:
+            s = 20
+        elif subseq(w, name):
+            s = 8
+        else:
+            return 0
+        total += s
+    return total
+
+
+def subseq(w, s):
+    it = iter(s)
+    return all(c in it for c in w)
+
+
+# ── help capture ────────────────────────────────────────────────────────────
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x08.")
+
+
+def capture_help(cmd):
+    """Run `cmd --help` safely: no stdin, own session, killed after 3 s."""
+    env = dict(os.environ, NO_COLOR="1", TERM="dumb", PAGER="cat", MANPAGER="cat")
+    for flag in ("--help", "-h"):
+        try:
+            p = subprocess.Popen([cmd, flag], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        except OSError as e:
+            return [f"couldn't run {cmd}: {e.strerror}"]
+        try:
+            out, _ = p.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            p.communicate()
+            return [f"{cmd} {flag} didn't finish in 3 s, so it was stopped.",
+                    "It probably starts the program instead of printing help."]
+        text = ANSI.sub("", out.decode(errors="replace")).expandtabs(4)
+        lines = text.splitlines()
+        if len("".join(lines).strip()) > 20 or flag == "-h":
+            return lines or ["(no output)"]
+    return ["(no output)"]
+
+
+# ── the menu ────────────────────────────────────────────────────────────────
+
+class App:
+    def __init__(self, scr, plain):
+        self.scr, self.plain = scr, plain
+        self.tools = []
+        self.query = ""
+        self.tab = self.show = self.sort = 0
+        self.sel = self.top = 0
+        self.sel_t = time.time()
+        self.last_sel = None
+        self.msg = None
+        curses.curs_set(0)
+        curses.start_color()
+        curses.use_default_colors()
+        self.C = {}
+        for i, (n, c) in enumerate([("red", curses.COLOR_RED), ("green", curses.COLOR_GREEN),
+                                     ("yellow", curses.COLOR_YELLOW), ("blue", curses.COLOR_BLUE),
+                                     ("magenta", curses.COLOR_MAGENTA), ("cyan", curses.COLOR_CYAN),
+                                     ("white", curses.COLOR_WHITE)], 1):
+            curses.init_pair(i, c, -1)
+            self.C[n] = curses.color_pair(i)
+        if curses.COLORS >= 16:
+            curses.init_pair(8, 8, -1)
+            self.C["dim"] = curses.color_pair(8)
+        else:
+            self.C["dim"] = self.C["white"] | curses.A_DIM
+        self.T = None
+        if theme_tui:
+            try:
+                self.T = theme_tui.Theme()
+                self.C.update(self.T.setup())
+            except curses.error:
+                self.T = None
+        scr.keypad(True)
+        curses.raw()  # so ^s/^o reach us instead of the tty's flow control
+
+    def hl(self, attr, on=True):
+        """attr drawn on the highlight row (theme surface colour)."""
+        if not on:
+            return attr
+        return self.T.hi(attr) if self.T else attr | curses.A_REVERSE
+
+    def chip(self):
+        return self.C.get("chip", self.C["cyan"] | curses.A_REVERSE | curses.A_BOLD)
+
+    def retheme(self):
+        if self.T and self.T.maybe_reload():
+            self.scr.clear()
+
+    def put(self, y, x, s, attr=0):
+        H, W = self.scr.getmaxyx()
+        if 0 <= y < H and 0 <= x < W:
+            try:
+                self.scr.addstr(y, x, fit(s, W - x), attr)
+            except curses.error:
+                pass
+
+    def banner(self, y, x, reveal=None):
+        grad = [self.C.get("primary", self.C["blue"]), self.C.get("secondary", self.C["cyan"]),
+                self.C.get("tertiary", self.C["magenta"])]
+        now = time.time()
+        for r, line in enumerate(BANNER):
+            for c, ch in enumerate(line):
+                if ch == " ":
+                    continue
+                if reveal and reveal[r][c] > now:
+                    self.put(y + r, x + c, random.choice(NOISE), self.C["dim"])
+                else:
+                    self.put(y + r, x + c, ch, grad[min(2, c * 3 // len(line))] | curses.A_BOLD)
+
+    # ── loading ────────────────────────────────────────────────────────────
+    def load(self):
+        prog = {"step": "starting"}
+        res = {}
+        th = threading.Thread(target=lambda: res.update(t=gather(prog)), daemon=True)
+        th.start()
+        now = time.time()
+        reveal = [[now + random.uniform(0.05, 0.6) for _ in l] for l in BANNER]
+        self.scr.timeout(30)
+        shelf = ""
+        while th.is_alive() or (not self.plain and time.time() < now + 0.7):
+            H, W = self.scr.getmaxyx()
+            self.scr.erase()
+            y = max(0, H // 2 - 4)
+            self.banner(y, (W - swidth(BANNER[0])) // 2, None if self.plain else reveal)
+            if not self.plain:  # tools tumbling onto a shelf
+                if len(shelf) < 24 and random.random() < 0.6:
+                    shelf += random.choice(list(ICON.values()))
+                self.put(y + 4, (W - 26) // 2, " " + " ".join(shelf[-12:]), self.C["yellow"])
+                self.put(y + 5, (W - 26) // 2, "▔" * 26, self.C["dim"])
+            sp = SPIN[int(time.time() * 12) % 10]
+            s = f"{sp} reading {prog['step']}…"
+            self.put(y + 7, (W - swidth(s)) // 2, s, self.C["dim"])
+            self.scr.refresh()
+            if self.scr.getch() in (27, ord("q")) and not th.is_alive():
+                break
+        th.join()
+        self.tools = res.get("t", [])
+        self.scr.timeout(60)
+
+    # ── filtering ──────────────────────────────────────────────────────────
+    def visible(self):
+        tab = TABS[self.tab][0]
+        kinds = SHOW[self.show][1]
+        out = []
+        words = self.query.lower().split()
+        for t in self.tools:
+            if t.source == "dep" and tab != "+deps":
+                continue
+            if tab == "mine" and t.source != "mine":
+                continue
+            if tab == "pacman" and t.source != "pacman":
+                continue
+            if tab == "aur" and t.source != "aur":
+                continue
+            if tab == "uv/npm" and t.source not in ("uv", "npm"):
+                continue
+            if tab == "unused" and t.uses:
+                continue
+            if t.kind not in kinds and not (tab == "mine"):
+                continue
+            s = score(t, words) if words else 1
+            if s:
+                out.append((s, t))
+        if words:
+            out.sort(key=lambda st: (-st[0], st[1].name))
+        elif SORTS[self.sort] == "most used":
+            out.sort(key=lambda st: (-st[1].uses, st[1].name))
+        elif SORTS[self.sort] == "newest":
+            out.sort(key=lambda st: -st[1].installed)
+        else:
+            order = {"mine": 0, "uv": 1, "npm": 1, "aur": 2, "pacman": 3, "dep": 4}
+            out.sort(key=lambda st: (order[st[1].source], st[1].name))
+        return [t for _, t in out]
+
+    # ── drawing ────────────────────────────────────────────────────────────
+    def draw(self):
+        self.retheme()
+        H, W = self.scr.getmaxyx()
+        self.scr.erase()
+        if W < 70 or H < 14:
+            self.put(0, 0, "toolbox needs 70×14 · make the window bigger", self.C["yellow"])
+            self.scr.refresh()
+            return []
+        self.banner(0, 2)
+        counts = collections.Counter(t.source for t in self.tools)
+        bx = swidth(BANNER[0]) + 5
+        stats = [(f"{counts['mine']}", "mine", "magenta"), (f"{counts['pacman']}", "pkg", "blue"),
+                 (f"{counts['aur']}", "aur", "yellow"), (f"{counts['uv'] + counts['npm']}", "uv/npm", "green")]
+        x = bx
+        for n, label, col in stats:
+            self.put(0, x, n, self.C[col] | curses.A_BOLD)
+            self.put(0, x + len(n) + 1, label, self.C["dim"])
+            x += len(n) + len(label) + 4
+        self.put(1, bx, f"showing: {SHOW[self.show][0]} · sort: {SORTS[self.sort]}", self.C["dim"])
+        # tabs
+        x = bx
+        for i, (t, _) in enumerate(TABS):
+            label = f" {t} "
+            a = self.chip() if i == self.tab else self.C["dim"]
+            self.put(2, x, label, a)
+            x += swidth(label) + 1
+
+        # search line
+        blink = "▏" if self.plain or int(time.time() * 2) % 2 else " "
+        self.put(4, 2, "❯ ", self.C.get("primary", self.C["magenta"]) | curses.A_BOLD)
+        if self.query:
+            self.put(4, 4, self.query + blink, self.C["white"] | curses.A_BOLD)
+        else:
+            self.put(4, 4, blink + f"type to search {TABS[self.tab][1]}…", self.C["dim"])
+        vis = self.visible()
+        cnt = f"{len(vis)} tool" + ("" if len(vis) == 1 else "s")
+        self.put(4, W - len(cnt) - 2, cnt, self.C["dim"])
+        self.put(5, 0, "─" * W, self.C["dim"])
+
+        lw = max(40, min(62, W * 45 // 100))
+        rows = H - 8
+        self.sel = max(0, min(self.sel, len(vis) - 1)) if vis else 0
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + rows:
+            self.top = self.sel - rows + 1
+        for i, t in enumerate(vis[self.top:self.top + rows]):
+            y = 6 + i
+            on = self.top + i == self.sel
+            if on:
+                self.put(y, 1, " " * (lw - 1), self.hl(0))
+            self.put(y, 1, "▶" if on else " ", self.hl(self.C.get("primary", self.C["magenta"]) | curses.A_BOLD, on))
+            self.put(y, 3, ICON[t.kind], self.hl(self.C.get("secondary", self.C["cyan"]), on))
+            b, bc = BADGE[t.source]
+            used = f"{t.uses}×" if t.uses else ""
+            self.put(y, lw - 11, f"{b:>4}", self.hl(self.C[bc], on))
+            self.put(y, lw - 6, f"{used:>4}", self.hl(self.C["green"], on))
+            self.put(y, 5, fit(t.name, lw - 18), self.hl(curses.A_BOLD if on else 0, on))
+        if not vis:
+            self.put(8, 6, "(·_·)  nothing matches", self.C["dim"])
+            self.put(9, 6, "try another tab, or ctrl-g to include GUI apps", self.C["dim"])
+        for y in range(6, H - 2):
+            self.put(y, lw + 1, "│", self.C["dim"])
+        if vis:
+            self.detail(vis[self.sel], lw + 3, W - lw - 4, rows)
+
+        self.put(H - 2, 0, "─" * W, self.C["dim"])
+        if self.msg and time.time() - self.msg[2] < 4:
+            self.put(H - 2, 2, f" {self.msg[0]} ", self.C[self.msg[1]] | curses.A_BOLD)
+        keys = [("⏎", "help"), ("^o", "run"), ("^y", "copy"), ("⇥", "tab"), ("^g", "gui"),
+                ("^s", "sort"), ("^e", "edit"), ("esc", "clear/quit")]
+        x = 1
+        for k, label in keys:
+            need = swidth(k) + swidth(label) + 4
+            if x + need >= W:
+                break
+            self.put(H - 1, x, f" {k} ", self.chip())
+            self.put(H - 1, x + swidth(k) + 2, f" {label}", self.C["dim"])
+            x += need
+        self.scr.refresh()
+        return vis
+
+    def detail(self, t, x, w, rows):
+        if t is not self.last_sel:
+            self.last_sel, self.sel_t = t, time.time()
+        y = 6
+        b, bc = BADGE[t.source]
+        self.put(y, x, t.name, self.C["white"] | curses.A_BOLD)
+        self.put(y, x + swidth(t.name) + 2, f" {b} ", self.C[bc] | curses.A_REVERSE)
+        if t.version:
+            self.put(y, x + swidth(t.name) + len(b) + 5, t.version, self.C["dim"])
+        y += 2
+        # description types itself out when the selection changes
+        shown = t.desc if self.plain else t.desc[:int((time.time() - self.sel_t) * 400) + 1]
+        for line in textwrap.wrap(shown or "(no description)", max(10, w))[:4]:
+            self.put(y, x, line, self.C["cyan"])
+            y += 1
+        y += 1
+        facts = []
+        if t.cmds and t.cmds != [t.name]:
+            facts.append(("commands", ", ".join(t.cmds)))
+        elif t.cmds:
+            facts.append(("command", t.cmds[0]))
+        else:
+            facts.append(("command", "(none, it's a library, font or theme)"))
+        kind = {"cli": "terminal command", "tui": "terminal app (full screen)", "gui": "desktop app",
+                "none": "no command", "script": "your script"}[t.kind]
+        facts.append(("type", kind))
+        facts.append(("history", f"used {t.uses}× in bash history" if t.uses else "not in your bash history"))
+        if t.installed:
+            what = "changed" if t.source == "mine" else "installed"
+            facts.append((what, f"{ago(t.installed)} · {time.strftime('%d %b %Y', time.localtime(t.installed))}"))
+        if t.size:
+            facts.append(("size", human(t.size)))
+        if t.path:
+            facts.append(("file", tilde(t.path)))
+        if t.url:
+            facts.append(("web", t.url))
+        for k, v in facts:
+            if y >= 6 + rows:
+                return
+            self.put(y, x, f"{k:>9}", self.C["dim"])
+            for i, line in enumerate(textwrap.wrap(v, max(10, w - 11))[:3]):
+                self.put(y, x + 11, line, self.C["green"] if k == "history" and t.uses else 0)
+                y += 1
+        rest = t.header
+        while rest and not rest[0].strip():
+            rest = rest[1:]
+        while rest and rest[0].strip():
+            rest = rest[1:]  # skip the paragraph already shown as the description
+        if t.source == "mine" and any(l.strip() for l in rest) and y < 6 + rows - 2:
+            y += 1
+            self.put(y, x, "from the top of the file", self.C["dim"])
+            for line in rest:
+                if y >= 6 + rows:
+                    break
+                self.put(y, x + 1, fit(line, w - 1), self.C["white"] | curses.A_DIM)
+                y += 1
+
+    # ── pager ──────────────────────────────────────────────────────────────
+    def pager(self, title, lines):
+        top = 0
+        q = ""
+        self.scr.timeout(-1)
+        while True:
+            self.retheme()
+            H, W = self.scr.getmaxyx()
+            self.scr.erase()
+            self.put(0, 0, " " * W, self.chip())
+            self.put(0, 2, f" {title} ", self.chip())
+            pos = f" {min(len(lines), top + H - 2)}/{len(lines)} "
+            self.put(0, W - len(pos) - 1, pos, self.chip())
+            for i, line in enumerate(lines[top:top + H - 2]):
+                a = 0
+                if q and q.lower() in line.lower():
+                    a = self.C["yellow"] | curses.A_BOLD
+                elif re.match(r"^\s*-", line):
+                    a = self.C["green"]
+                elif re.match(r"^[A-Z][A-Za-z ]+:?$", line.strip()) and line.strip():
+                    a = self.C["magenta"] | curses.A_BOLD
+                self.put(1 + i, 1, line, a)
+            self.put(H - 1, 1, "↑↓ jk scroll · space/pgdn page · g/G ends · / find · q back"
+                     + (f"   finding: {q}" if q else ""), self.C["dim"])
+            self.scr.refresh()
+            ch = self.scr.getch()
+            page = H - 3
+            if ch in (ord("q"), 27, curses.KEY_LEFT, 10, 13):
+                break
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                top += 1
+            elif ch in (curses.KEY_UP, ord("k")):
+                top -= 1
+            elif ch in (curses.KEY_NPAGE, ord(" ")):
+                top += page
+            elif ch in (curses.KEY_PPAGE, ord("b")):
+                top -= page
+            elif ch == ord("g"):
+                top = 0
+            elif ch == ord("G"):
+                top = len(lines) - page
+            elif ch == ord("/"):
+                q = self.prompt("find: ")
+                for i in range(top + 1, len(lines)):
+                    if q and q.lower() in lines[i].lower():
+                        top = i
+                        break
+            elif ch == ord("n") and q:
+                for i in range(top + 1, len(lines)):
+                    if q.lower() in lines[i].lower():
+                        top = i
+                        break
+            top = max(0, min(top, max(0, len(lines) - page)))
+        self.scr.timeout(60)
+
+    def prompt(self, label):
+        H, W = self.scr.getmaxyx()
+        s = ""
+        self.scr.timeout(-1)
+        try:
+            return self._prompt(label, H, W)
+        finally:
+            self.scr.timeout(60)
+
+    def _prompt(self, label, H, W):
+        s = ""
+        while True:
+            self.put(H - 1, 0, " " * (W - 1))
+            self.put(H - 1, 1, label + s + "▏", self.C["yellow"] | curses.A_BOLD)
+            self.scr.refresh()
+            ch = self.scr.get_wch()
+            if ch in ("\n", "\r"):
+                return s
+            if ch == "\x1b":
+                return ""
+            if ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                s = s[:-1]
+            elif isinstance(ch, str) and ch.isprintable():
+                s += ch
+
+    # ── actions ────────────────────────────────────────────────────────────
+    def show_help(self, t):
+        if t.source == "mine" and t.path and not os.path.islink(t.path):
+            try:
+                with open(t.path, errors="replace") as f:
+                    body = f.read().expandtabs(4).splitlines()
+            except OSError as e:
+                body = [str(e)]
+            return self.pager(f"{t.name} · {tilde(t.path)}", body)
+        cmd = t.main_cmd
+        if not cmd:
+            return self.say(f"{t.name} has no command to ask for help", "yellow")
+        if t.kind == "gui":
+            return self.say(f"{t.name} is a desktop app · ^o opens it", "yellow")
+        H, W = self.scr.getmaxyx()
+        self.put(H - 2, 2, f" {SPIN[0]} asking {cmd} for its help… ", self.C["yellow"] | curses.A_BOLD)
+        self.scr.refresh()
+        lines = capture_help(cmd)
+        intro = [f"{t.name}: {t.desc}", ""] if t.desc else []
+        if len(t.cmds) > 1:
+            intro += [f"also gives you: {', '.join(c for c in t.cmds if c != cmd)}", ""]
+        self.pager(f"{os.path.basename(cmd)} --help", intro + lines)
+
+    def run_tool(self, t):
+        cmd = t.main_cmd
+        if not cmd:
+            return self.say("nothing to run", "yellow")
+        if t.kind == "gui":
+            subprocess.Popen([cmd], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return self.say(f"launched {cmd}", "green")
+        args = self.prompt(f"run {cmd} with arguments (enter for none): ")
+        curses.def_prog_mode()
+        curses.endwin()
+        print(f"\n\033[36m── toolbox ── \033[1m{os.path.basename(cmd)} {args}\033[0m\n")
+        try:
+            subprocess.call(f"{shlex.quote(cmd)} {args}", shell=True)
+        except KeyboardInterrupt:
+            pass
+        try:
+            input("\n\033[2m[enter] back to toolbox\033[0m ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        curses.reset_prog_mode()
+        curses.curs_set(0)
+        self.scr.refresh()
+
+    def edit(self, t):
+        if not t.path or os.path.islink(t.path):
+            return self.say("^e edits your own scripts", "yellow")
+        ed = os.environ.get("VISUAL") or os.environ.get("EDITOR")
+        if ed:
+            curses.def_prog_mode()
+            curses.endwin()
+            subprocess.call([ed, t.path])
+            curses.reset_prog_mode()
+            curses.curs_set(0)
+        else:
+            subprocess.Popen(["xdg-open", t.path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            self.say(f"opened {t.name} in your default editor", "green")
+
+    def copy(self, t):
+        try:
+            subprocess.run(["wl-copy", t.main_cmd or t.name], timeout=3)
+            self.say(f"copied “{t.main_cmd or t.name}”", "green")
+        except Exception:
+            self.say("couldn't reach the clipboard (wl-copy)", "red")
+
+    def say(self, text, col):
+        self.msg = (text, col, time.time())
+
+    def run(self):
+        self.load()
+        while True:
+            vis = self.draw()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            cur = vis[self.sel] if vis else None
+            H, _ = self.scr.getmaxyx()
+            if ch == curses.KEY_RESIZE:
+                continue
+            if ch in ("\t", curses.KEY_RIGHT, curses.KEY_BTAB, curses.KEY_LEFT, "\x07", "\x13"):
+                self.scr.clear()  # the list changes shape: repaint every cell
+            if ch == "\x03":  # ctrl-c (raw mode)
+                return
+            if ch in ("\x1b",):
+                if self.query:
+                    self.query = ""
+                    self.sel = 0
+                else:
+                    return
+            elif ch in (curses.KEY_DOWN, "\x0e"):
+                self.sel += 1
+            elif ch in (curses.KEY_UP, "\x10"):
+                self.sel = max(0, self.sel - 1)
+            elif ch == curses.KEY_NPAGE:
+                self.sel += H - 9
+            elif ch == curses.KEY_PPAGE:
+                self.sel = max(0, self.sel - (H - 9))
+            elif ch == curses.KEY_HOME:
+                self.sel = 0
+            elif ch == curses.KEY_END:
+                self.sel = len(vis) - 1
+            elif ch in ("\t", curses.KEY_RIGHT):
+                self.tab = (self.tab + 1) % len(TABS)
+                self.sel = 0
+            elif ch in (curses.KEY_BTAB, curses.KEY_LEFT):
+                self.tab = (self.tab - 1) % len(TABS)
+                self.sel = 0
+            elif ch == "\x07":  # ctrl-g
+                self.show = (self.show + 1) % len(SHOW)
+                self.say(f"showing {SHOW[self.show][0]}", "cyan")
+            elif ch == "\x13":  # ctrl-s
+                self.sort = (self.sort + 1) % len(SORTS)
+                self.say(f"sorted by {SORTS[self.sort]}", "cyan")
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                if cur:
+                    self.show_help(cur)
+            elif ch == "\x0f" and cur:  # ctrl-o
+                self.run_tool(cur)
+            elif ch == "\x19" and cur:  # ctrl-y
+                self.copy(cur)
+            elif ch == "\x05" and cur:  # ctrl-e
+                self.edit(cur)
+            elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                self.query = self.query[:-1]
+                self.sel = 0
+            elif ch == "\x15":  # ctrl-u
+                self.query = ""
+                self.sel = 0
+            elif isinstance(ch, str) and ch.isprintable():
+                self.query += ch
+                self.sel = 0
+
+
+def list_mode():
+    tools = gather({})
+    for t in sorted(tools, key=lambda t: (t.source, t.name)):
+        if t.source == "dep":
+            continue
+        print(f"{BADGE[t.source][0]:<5} {t.name:<28} {t.uses:>4}×  {t.desc}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="A searchable menu of everything you have installed.")
+    ap.add_argument("--plain", action="store_true", help="no animations")
+    ap.add_argument("--list", action="store_true", help="print everything and exit")
+    a = ap.parse_args()
+    if a.list or not sys.stdout.isatty():
+        return list_mode()
+    os.environ.setdefault("ESCDELAY", "25")
+    plain = a.plain or bool(os.environ.get("NO_COLOR"))
+    try:
+        curses.wrapper(lambda s: App(s, plain).run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

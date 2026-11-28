@@ -1,0 +1,35 @@
+# "the-scream" -- built around Munch, The Scream (1893, National Museum, Oslo). Blood-orange sky
+# streaked with yellow over a deep blue fjord and a pale, swaying figure.
+mode = "dark"
+
+accent = "#ec6c3c"
+secondary = "#e8b04a"
+tertiary = "#5f7ccc"
+selection = "#2a2e45"
+muted = "#484c66"
+
+background = "#12141f"
+dark_background = "#0d0f17"
+darker_background = "#090a10"
+lighter_background = "#1e2133"
+
+foreground = "#ecdbc4"
+dark_foreground = "#8c899c"
+light_foreground = "#ccc1b1"
+bright_foreground = "#f8ebd6"
+
+red = "#e4513f"
+yellow = "#e8b04a"
+orange = "#ec6c3c"
+green = "#91a462"
+cyan = "#71a6b3"
+blue = "#5f7ccc"
+magenta = "#c66f92"
+brown = "#6b3e28"
+
+bright_red = "#f07a67"
+bright_yellow = "#f2cb7c"
+bright_green = "#b0c088"
+bright_cyan = "#98c2cc"
+bright_blue = "#8ca1de"
+bright_magenta = "#da95b0"

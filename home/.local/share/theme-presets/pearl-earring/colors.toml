@@ -1,0 +1,35 @@
+# "pearl-earring" -- built around Vermeer, Girl with a Pearl Earring (c. 1665, Mauritshuis). Near-black
+# ground, ultramarine turban, ochre headcloth, red lips, the pearl itself.
+mode = "dark"
+
+accent = "#6f98d6"
+secondary = "#7fb0c2"
+tertiary = "#e2b46e"
+selection = "#222a40"
+muted = "#3c435c"
+
+background = "#0b0c14"
+dark_background = "#08090f"
+darker_background = "#05060a"
+lighter_background = "#171a27"
+
+foreground = "#ece4d6"
+dark_foreground = "#80879b"
+light_foreground = "#c9c4bb"
+bright_foreground = "#faf4e8"
+
+red = "#dc6560"
+yellow = "#e2b46e"
+orange = "#dc8d58"
+green = "#93ab7c"
+cyan = "#7fb0c2"
+blue = "#6f98d6"
+magenta = "#c78ea3"
+brown = "#6a4a26"
+
+bright_red = "#ec8a84"
+bright_yellow = "#f0cf96"
+bright_green = "#b1c69c"
+bright_cyan = "#a4cad8"
+bright_blue = "#97b6e4"
+bright_magenta = "#dcadbe"

@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Loops random tte effects over random art in ~/.config/screensaver/art until any key or mouse motion.
+TTE="$HOME/.local/bin/tte"
+ART_DIR="$HOME/.config/screensaver/art"
+HOLD=4   # seconds to leave the finished art on screen before the next effect
+
+# Effects that are too short or too plain to be worth watching.
+SKIP='print|wipe|colorshift|highlight|expand|slide|randomsequence|middleout'
+mapfile -t EFFECTS < <("$TTE" --help | grep -oP '\{\Kbeams[^}]+' | head -1 | tr , '\n' | grep -vxE "$SKIP")
+last=
+pick_effect() {
+  local e
+  while e=$(shuf -n1 -e "${EFFECTS[@]}"); [[ $e == "$last" && ${#EFFECTS[@]} -gt 1 ]]; do :; done
+  last=$e
+  effect=$e   # set a global: $(pick_effect) would run in a subshell and forget $last
+}
+
+# Hide cursor and turn on "any-motion" mouse reporting, so moving the mouse
+# sends bytes to stdin and the same `read` that catches keys catches the mouse.
+printf '\e[?25l\e[?1003h'
+cleanup() { printf '\e[?1003l\e[?25h'; [[ -n $pid ]] && kill "$pid" 2>/dev/null; exit 0; }
+trap cleanup EXIT INT TERM HUP
+
+# Swallow anything typed in the first moment (the keypress that triggered us).
+read -rsn 10000 -t 0.3 || true
+
+while true; do
+  art=$(find "$ART_DIR" -name '*.txt' | shuf -n1)
+  pick_effect
+  clear
+  "$TTE" -i "$art" --frame-rate 120 --canvas-width 0 --canvas-height 0 \
+    --anchor-canvas c --anchor-text c "$effect" &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null; do
+    read -rsn1 -t 0.05 && exit 0
+  done
+  pid=
+  read -rsn1 -t "$HOLD" && exit 0
+done

@@ -1,0 +1,9 @@
+[Unit]
+Description=Update FreeCAD weekly AppImage
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=FREECAD_UPDATE_NOTIFY=1
+ExecStart=%h/.local/bin/freecad-update

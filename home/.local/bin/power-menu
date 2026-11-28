@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SUPER+M: lock / suspend / logout / reboot / shutdown via rofi (themed by
+# ~/.config/rofi/config.rasi). Reboot and shutdown ask for confirmation.
+set -euo pipefail
+
+# Nerd Font glyphs (no emoji font on this machine)
+lock=$'  Lock'; sleep=$'  Suspend'; logout=$'  Log out'
+reboot=$'  Reboot'; off=$'  Shut down'
+
+menu() { rofi -dmenu -i -p "$1" -theme-str 'window {width: 300px;} listview {lines: '"$2"';} inputbar {enabled: false;}'; }
+confirm() { [[ "$(printf 'No\nYes' | menu "$1?" 2)" == Yes ]]; }
+
+pick="$(printf '%s\n' "$lock" "$sleep" "$logout" "$reboot" "$off" | menu power 5)" || exit 0
+case "$pick" in
+    "$lock")   loginctl lock-session ;;
+    "$sleep")  systemctl suspend ;;          # hypridle locks before sleep
+    "$logout") confirm "Log out"  && { command -v hyprshutdown >/dev/null && hyprshutdown || hyprctl dispatch 'hl.dsp.exit()'; } ;;
+    "$reboot") confirm "Reboot"   && systemctl reboot ;;
+    "$off")    confirm "Shut down" && systemctl poweroff ;;
+esac

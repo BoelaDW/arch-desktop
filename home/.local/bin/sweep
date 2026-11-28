@@ -1,0 +1,1422 @@
+#!/usr/bin/env python3
+"""
+sweep - see what is eating the disk, then move it to ~/storage or delete it.
+
+  sweep [PATH]           browse PATH (default ~), biggest first
+  sweep --top [PATH]     just print the biggest things and exit
+  sweep --plain          same TUI, no animations
+
+Sizes are real disk usage (allocated blocks); hard links count once; other
+drives mounted inside PATH (like ~/storage itself) are skipped.
+
+Moving keeps the path relative to home:  ~/Videos/x  ->  ~/storage/Videos/x
+Files are copied, flushed to disk, and only then is the original removed, so
+a cancelled or failed move never loses anything.
+
+Stdlib only. Colours come from the terminal palette, so they follow `theme`.
+"""
+import argparse
+import curses
+import errno
+import os
+import random
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+try:  # colours from ~/.config/theme/colors.conf, shared by all my TUIs
+    import theme_tui
+except ImportError:
+    theme_tui = None
+
+HOME = os.path.realpath(os.path.expanduser("~"))
+STORAGE = os.path.join(HOME, "storage")
+TRASH = os.path.join(HOME, ".local/share/Trash")
+
+BANNER = [
+    "┏━┓╻ ╻┏━╸┏━╸┏━┓",
+    "┗━┓┃╻┃┣╸ ┣╸ ┣━┛",
+    "┗━┛┗┻┛┗━╸┗━╸╹  ",
+]
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+GLYPH = {"d": "", "f": "", "l": "", "m": "", "x": ""}
+TRUCK = ""
+NOISE = "░▒▓<>/\\|*+#%=~"
+SPARKS = "✦✧·*+˚"
+
+# Paths where a delete gets a second, louder confirmation.
+PROTECTED = [HOME + p for p in ("/.ssh", "/.gnupg", "/.config", "/.dotfiles",
+             "/.local/share/keyrings", "/.password-store", "/.local/bin",
+             "/Documents")]
+SECRET = [HOME + p for p in ("/.ssh", "/.gnupg", "/.local/share/keyrings",
+          "/.password-store", "/.dotfiles")]
+
+CACHE_DIRS = {".cache", "cache", "Cache", "caches", "Caches", "CachedData",
+              "GPUCache", "Code Cache", "ShaderCache", "DawnCache",
+              "GrShaderCache", "DawnGraphiteCache", "shadercache", ".npm",
+              ".gradle", ".m2", "go-build"}
+BUILD_DIRS = {"node_modules", "__pycache__", ".venv", "venv", ".tox",
+              ".mypy_cache", ".pytest_cache", ".ruff_cache", ".next",
+              ".parcel-cache", ".turbo", ".godot"}
+VIDEO = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v", ".mts", ".wmv"}
+DISK = {".iso", ".img", ".qcow2", ".vdi", ".vmdk", ".raw"}
+ARCHIVE = {".zip", ".tar", ".gz", ".xz", ".zst", ".7z", ".rar", ".bz2", ".tgz"}
+
+
+# ── small helpers ───────────────────────────────────────────────────────────
+
+def human(n):
+    if n is None:
+        return "?"
+    n = float(n)
+    for u in "BKMGT":
+        if abs(n) < 1024 or u == "T":
+            if u == "B":
+                return f"{n:.0f}B"
+            return f"{n:.1f}{u}" if n < 10 else f"{n:.0f}{u}"
+        n /= 1024
+
+
+def age(mtime):
+    if not mtime:
+        return ""
+    d = (time.time() - mtime) / 86400
+    if d < 1:
+        return "today"
+    if d < 14:
+        return f"{d:.0f}d"
+    if d < 60:
+        return f"{d / 7:.0f}w"
+    if d < 730:
+        return f"{d / 30.4:.0f}mo"
+    return f"{d / 365:.0f}y"
+
+
+def tilde(p):
+    return "~" + p[len(HOME):] if p == HOME or p.startswith(HOME + "/") else p
+
+
+def under(p, root):
+    return p == root or p.startswith(root.rstrip("/") + "/")
+
+
+def cwidth(c):
+    if unicodedata.combining(c):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def swidth(s):
+    return sum(cwidth(c) for c in s)
+
+
+def fit(s, w):
+    """Clip s to w terminal cells, ending in … if it was cut."""
+    if w <= 0:
+        return ""
+    if swidth(s) <= w:
+        return s
+    out, used = [], 0
+    for c in s:
+        cw = cwidth(c)
+        if used + cw > w - 1:
+            break
+        out.append(c)
+        used += cw
+    return "".join(out) + "…"
+
+
+def disk(path):
+    try:
+        v = os.statvfs(path)
+    except OSError:
+        return None
+    total = v.f_blocks * v.f_frsize
+    free = v.f_bavail * v.f_frsize
+    return total, free
+
+
+def read_mounts():
+    out = set()
+    try:
+        with open("/proc/self/mountinfo") as f:
+            for line in f:
+                mp = line.split()[4]
+                out.add(mp.encode().decode("unicode_escape"))
+    except OSError:
+        pass
+    return out
+
+
+def storage_ready():
+    return os.path.ismount(STORAGE)
+
+
+# ── scanning ────────────────────────────────────────────────────────────────
+
+class Node:
+    """A directory: total size of everything below it. Files are not kept;
+    they are listed fresh from disk when you open the folder."""
+    __slots__ = ("name", "parent", "size", "files", "mtime", "children", "err")
+
+    def __init__(self, name, parent):
+        self.name, self.parent = name, parent
+        self.size = self.files = 0
+        self.mtime = 0.0
+        self.children = {}
+        self.err = False
+
+    @property
+    def path(self):
+        parts, n = [], self
+        while n.parent is not None:
+            parts.append(n.name)
+            n = n.parent
+        return os.path.join(n.name, *reversed(parts))
+
+
+class ScanState:
+    def __init__(self, mounts):
+        self.mounts = mounts
+        self.files = self.dirs = self.bytes = self.errors = 0
+        self.current = ""
+        self.big = (0, "")
+        self.seen = set()
+        self.cancel = False
+
+
+def scan_dir(path, name, parent, S):
+    node = Node(name, parent)
+    try:
+        it = os.scandir(path)
+    except OSError:
+        node.err = True
+        S.errors += 1
+        return node
+    S.dirs += 1
+    S.current = path
+    with it:
+        for e in it:
+            if S.cancel:
+                break
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if e.path in S.mounts:
+                        continue
+                    c = scan_dir(e.path, e.name, node, S)
+                    node.children[e.name] = c
+                    node.size += c.size
+                    node.files += c.files
+                    if c.mtime > node.mtime:
+                        node.mtime = c.mtime
+                else:
+                    st = e.stat(follow_symlinks=False)
+                    if st.st_nlink > 1:
+                        key = (st.st_dev, st.st_ino)
+                        if key in S.seen:
+                            continue
+                        S.seen.add(key)
+                    b = st.st_blocks * 512
+                    node.size += b
+                    node.files += 1
+                    if st.st_mtime > node.mtime:
+                        node.mtime = st.st_mtime
+                    S.files += 1
+                    S.bytes += b
+                    if b > S.big[0]:
+                        S.big = (b, e.path)
+            except OSError:
+                S.errors += 1
+    return node
+
+
+class Entry:
+    __slots__ = ("name", "path", "kind", "size", "mtime", "node", "target", "tag")
+
+
+def classify(e):
+    """A short hint about what this thing is and what to do with it."""
+    p, name, low = e.path, e.name, e.name.lower()
+    if e.kind == "m":
+        return ("other drive", "dim")
+    if e.kind == "x":
+        return ("no access", "red")
+    if e.kind == "l":
+        if e.target and under(e.target, STORAGE):
+            return ("→ storage · b brings back", "cyan")
+        return ("→ " + tilde(e.target or "?"), "dim")
+    if p == TRASH:
+        return ("trash · empty it", "green")
+    if e.kind == "d":
+        if name in CACHE_DIRS or low.endswith("cache"):
+            return ("cache · rebuilds itself", "green")
+        if name in BUILD_DIRS:
+            return ("build output · regenerable", "yellow")
+        if name == "target" and os.path.exists(os.path.join(os.path.dirname(p), "Cargo.toml")):
+            return ("rust build · regenerable", "yellow")
+        if name == "steamapps" or name == "Games":
+            return ("games · M keeps a link", "cyan")
+        if p == HOME + "/.ollama/models":
+            return ("ai models · M keeps a link", "cyan")
+        if p == HOME + "/Downloads":
+            return ("downloads", "cyan")
+        if p in (HOME + "/Videos", HOME + "/Pictures", HOME + "/Music"):
+            return ("media → storage", "cyan")
+        return None
+    ext = os.path.splitext(low)[1]
+    if ext in VIDEO:
+        return ("video → storage", "cyan")
+    if ext in DISK:
+        return ("disk image", "cyan")
+    if ext in ARCHIVE:
+        return ("archive", "cyan")
+    if ext == ".appimage":
+        return ("appimage", "cyan")
+    return None
+
+
+def list_dir(node, mounts):
+    out = []
+    try:
+        it = os.scandir(node.path)
+    except OSError:
+        return out
+    with it:
+        for d in it:
+            e = Entry()
+            e.name, e.path, e.node, e.target = d.name, d.path, None, None
+            try:
+                st = d.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            e.mtime = st.st_mtime
+            if stat.S_ISLNK(st.st_mode):
+                e.kind, e.size = "l", st.st_blocks * 512
+                e.target = os.path.realpath(d.path)
+            elif stat.S_ISDIR(st.st_mode):
+                if d.path in mounts:
+                    e.kind, e.size = "m", None
+                else:
+                    e.kind = "d"
+                    e.node = node.children.get(d.name)
+                    e.size = e.node.size if e.node else None
+                    if e.node:
+                        e.mtime = e.node.mtime or e.mtime
+                        if e.node.err:
+                            e.kind = "x"
+            else:
+                e.kind, e.size = "f", st.st_blocks * 512
+            e.tag = classify(e)
+            out.append(e)
+    return out
+
+
+# ── moving and deleting (run in a worker thread) ────────────────────────────
+
+class Cancelled(Exception):
+    pass
+
+
+def apparent(path, job=None):
+    """Bytes a copy will write (file lengths, not blocks), and file count."""
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode):
+        return (st.st_size if stat.S_ISREG(st.st_mode) else 0), 1
+    total = n = 0
+    for root, _dirs, files in os.walk(path):
+        if job and job.cancel:
+            raise Cancelled
+        for f in files:
+            try:
+                s = os.lstat(os.path.join(root, f))
+            except OSError:
+                continue
+            if stat.S_ISREG(s.st_mode):
+                total += s.st_size
+            n += 1
+    return total, n
+
+
+def copy_file(src, dst, st, job):
+    with open(src, "rb") as fi, open(dst, "xb") as fo:
+        ifd, ofd, off = fi.fileno(), fo.fileno(), 0
+        use_sendfile = True
+        while True:
+            if job.cancel:
+                raise Cancelled
+            if use_sendfile:
+                try:
+                    n = os.sendfile(ofd, ifd, off, 32 << 20)
+                except OSError as e:
+                    if e.errno not in (errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP):
+                        raise
+                    use_sendfile = False
+                    fi.seek(off)
+                    continue
+            else:
+                buf = fi.read(8 << 20)
+                n = len(buf)
+                if n:
+                    fo.write(buf)
+            if n == 0:
+                break
+            off += n
+            job.done += n
+        fo.flush()
+        if os.fstat(ofd).st_size != os.fstat(ifd).st_size:
+            raise OSError(f"{tilde(src)} changed while it was being copied")
+    shutil.copystat(src, dst)
+    job.files += 1
+
+
+def copy_any(src, dst, job):
+    st = os.lstat(src)
+    job.cur = tilde(src)
+    if stat.S_ISLNK(st.st_mode):
+        os.symlink(os.readlink(src), dst)
+    elif stat.S_ISDIR(st.st_mode):
+        os.mkdir(dst)
+        with os.scandir(src) as it:
+            names = [e.name for e in it]
+        for n in names:
+            copy_any(os.path.join(src, n), os.path.join(dst, n), job)
+        shutil.copystat(src, dst, follow_symlinks=False)
+    elif stat.S_ISREG(st.st_mode):
+        copy_file(src, dst, st, job)
+    # sockets and fifos are skipped: they mean nothing once copied
+
+
+def _rm(fn, p, job):
+    try:
+        fn(p)
+        return True
+    except FileNotFoundError:
+        return True
+    except PermissionError:
+        try:  # read-only parent dirs (Go module cache, etc.)
+            os.chmod(os.path.dirname(p), 0o700)
+            fn(p)
+            return True
+        except OSError as e:
+            job.err(f"{tilde(p)}: {e.strerror}")
+    except OSError as e:
+        job.err(f"{tilde(p)}: {e.strerror}")
+    return False
+
+
+def rm_any(path, job):
+    """Remove a file, link or whole tree. Returns True if it is fully gone."""
+    if os.path.islink(path) or not os.path.isdir(path):
+        ok = _rm(os.unlink, path, job)
+        job.files += ok
+        return ok
+    ok = True
+    for root, dirs, files in os.walk(path, topdown=False):
+        if job.cancel:
+            raise Cancelled
+        job.cur = tilde(root)
+        for f in files:
+            if _rm(os.unlink, os.path.join(root, f), job):
+                job.files += 1
+            else:
+                ok = False
+        for d in dirs:
+            p = os.path.join(root, d)
+            ok &= _rm(os.unlink if os.path.islink(p) else os.rmdir, p, job)
+    return _rm(os.rmdir, path, job) and ok
+
+
+def dest_for(src):
+    rel = os.path.relpath(src, HOME)
+    if rel.startswith(".."):
+        rel = os.path.basename(src)
+    return os.path.join(STORAGE, rel)
+
+
+def unique(p):
+    if not os.path.lexists(p):
+        return p
+    base, ext = os.path.splitext(p) if os.path.isfile(p) else (p, "")
+    i = 2
+    while os.path.lexists(f"{base} ({i}){ext}"):
+        i += 1
+    return f"{base} ({i}){ext}"
+
+
+def prune_empty(d, stop):
+    while under(d, stop) and d != stop:
+        try:
+            os.rmdir(d)
+        except OSError:
+            return
+        d = os.path.dirname(d)
+
+
+class Job(threading.Thread):
+    def __init__(self, kind, items=(), link=False, path=None, mounts=()):
+        super().__init__(daemon=True)
+        self.kind, self.items, self.link, self.path = kind, list(items), link, path
+        self.mounts = mounts
+        self.total = self.done = self.files = 0
+        self.cur = self.phase = ""
+        self.errors, self.results, self.rescan = [], [], []
+        self.cancel = self.finished = False
+        self.t0 = self.tcopy = time.time()
+        self.node = self.scan = None
+
+    def err(self, msg):
+        if len(self.errors) < 200:
+            self.errors.append(msg)
+
+    def run(self):
+        try:
+            getattr(self, "do_" + self.kind)()
+        except Cancelled:
+            self.err("stopped")
+        except Exception as e:  # never leave the UI waiting forever
+            self.err(f"unexpected: {e!r}")
+        finally:
+            self.finished = True
+
+    def do_scan(self):
+        self.scan = ScanState(self.mounts)
+        self.node = scan_dir(self.path, self.path, None, self.scan)
+
+    def do_delete(self):
+        for it in self.items:
+            if self.cancel:
+                self.rescan.append(it.path)
+                break
+            self.cur = tilde(it.path)
+            try:
+                if rm_any(it.path, self):
+                    self.results.append(it)
+                else:
+                    self.rescan.append(it.path)
+            except Cancelled:
+                self.rescan.append(it.path)
+                raise
+
+    def _measure(self, paths):
+        self.phase = "measuring"
+        sizes = []
+        for p in paths:
+            self.cur = tilde(p)
+            b, _ = apparent(p, self)
+            sizes.append(b)
+            self.total += b
+        return sizes
+
+    def do_move(self):
+        if not storage_ready():
+            return self.err("~/storage isn't mounted, so nothing was moved")
+        sizes = self._measure([it.path for it in self.items])
+        _, free = disk(STORAGE)
+        if self.total > free - (256 << 20):
+            return self.err(f"storage has {human(free)} free, this needs {human(self.total)}")
+        self.phase, self.tcopy = "copying", time.time()
+        for it, b in zip(self.items, sizes):
+            if self.cancel:
+                break
+            src = it.path
+            dst = unique(dest_for(src))
+            try:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                copy_any(src, dst, self)
+                self.phase = "flushing to disk"
+                os.sync()
+                self.phase = "removing original"
+                if not rm_any(src, self):
+                    self.err(f"copied to {tilde(dst)}, but the original couldn't be fully removed")
+                    self.rescan.append(src)
+                    continue
+                if self.link:
+                    os.symlink(dst, src)
+                self.results.append((it, dst))
+            except Cancelled:
+                shutil.rmtree(dst, ignore_errors=True) if os.path.isdir(dst) else _quiet_unlink(dst)
+                self.err("cancelled · the original is untouched, the partial copy was removed")
+                return
+            except OSError as e:
+                shutil.rmtree(dst, ignore_errors=True) if os.path.isdir(dst) else _quiet_unlink(dst)
+                self.err(f"{tilde(src)}: {e.strerror or e} · original untouched")
+            finally:
+                self.phase = "copying"
+
+    def do_back(self):
+        targets = [os.path.realpath(it.path) for it in self.items]
+        self._measure(targets)
+        _, free = disk(HOME)
+        if self.total > free - (512 << 20):
+            return self.err(f"home has {human(free)} free, bringing this back needs {human(self.total)}")
+        self.phase, self.tcopy = "copying", time.time()
+        for it, tgt in zip(self.items, targets):
+            if self.cancel:
+                break
+            link = it.path
+            os.unlink(link)
+            try:
+                copy_any(tgt, link, self)
+                os.sync()
+                rm_any(tgt, self)
+                prune_empty(os.path.dirname(tgt), STORAGE)
+                self.results.append((it, tgt))
+            except (Cancelled, OSError) as e:
+                shutil.rmtree(link, ignore_errors=True) if os.path.isdir(link) else _quiet_unlink(link)
+                os.symlink(tgt, link)
+                if isinstance(e, Cancelled):
+                    self.err("cancelled · the link is back where it was")
+                    return
+                self.err(f"{tilde(tgt)}: {e.strerror or e} · link restored")
+
+
+def _quiet_unlink(p):
+    try:
+        os.unlink(p)
+    except OSError:
+        pass
+
+
+# ── system-level extras (outside home, need sudo) ───────────────────────────
+
+def gather_extras():
+    rows = []
+    pk, size, n = "/var/cache/pacman/pkg", 0, 0
+    try:
+        for e in os.scandir(pk):
+            try:
+                size += e.stat(follow_symlinks=False).st_blocks * 512
+                n += 1
+            except OSError:
+                pass
+    except OSError:
+        pass
+    rows.append(("pacman cache", f"{human(size)} · {n} files",
+                 "sudo pacman -Sc", "drops cached packages you no longer have installed"))
+    if shutil.which("paccache"):
+        rows.append(("", "", "sudo paccache -rk1", "keep only the newest cached copy of each package"))
+    try:
+        orph = subprocess.run(["pacman", "-Qdtq"], capture_output=True, text=True, timeout=10).stdout.split()
+    except Exception:
+        orph = []
+    if orph:
+        rows.append(("orphan packages", f"{len(orph)} nothing depends on",
+                     "sudo pacman -Rns $(pacman -Qdtq)", "lists them and asks before removing"))
+    try:
+        out = subprocess.run(["journalctl", "--disk-usage"], capture_output=True, text=True, timeout=10).stdout
+        jt = out.split("take up ")[1].split()[0]
+    except Exception:
+        jt = "?"
+    rows.append(("system journal", jt, "sudo journalctl --vacuum-size=200M", "keep the newest 200 MB of logs"))
+    if shutil.which("snapper"):
+        rows.append(("snapshots /home", "can hold deleted files",
+                     "sudo snapper -c home list", "see what snapper is keeping"))
+        rows.append(("", "", "sudo snapper -c home cleanup number", "apply the retention rule now"))
+        rows.append(("snapshots /", "", "sudo snapper -c root cleanup number", "same for the system subvolume"))
+    return rows
+
+
+# ── the TUI ─────────────────────────────────────────────────────────────────
+
+SORTS = ["size", "oldest", "name"]
+
+
+class App:
+    def __init__(self, scr, root_path, plain):
+        self.scr, self.plain, self.root_path = scr, plain, root_path
+        self.mounts = read_mounts() - {root_path}
+        self.root = self.cwd = None
+        self.cache, self.pos, self.marks = {}, {}, {}
+        self.sort = 0
+        self.status = None  # (text, colour, t0, sparkle)
+        self.errors = 0
+        self.frame = 0
+        curses.curs_set(0)
+        curses.start_color()
+        curses.use_default_colors()
+        names = ["red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+        cols = [curses.COLOR_RED, curses.COLOR_GREEN, curses.COLOR_YELLOW, curses.COLOR_BLUE,
+                curses.COLOR_MAGENTA, curses.COLOR_CYAN, curses.COLOR_WHITE]
+        self.C = {}
+        for i, (n, c) in enumerate(zip(names, cols), 1):
+            curses.init_pair(i, c, -1)
+            self.C[n] = curses.color_pair(i)
+        if curses.COLORS >= 16:
+            curses.init_pair(8, 8, -1)
+            self.C["dim"] = curses.color_pair(8)
+        else:
+            self.C["dim"] = self.C["white"] | curses.A_DIM
+        self.T = None
+        if theme_tui:
+            try:
+                self.T = theme_tui.Theme()
+                self.C.update(self.T.setup())
+            except curses.error:
+                self.T = None
+        self.scr.keypad(True)
+
+    # drawing primitives
+    def hl(self, attr, on=True):
+        """attr drawn on the highlight row (theme surface colour)."""
+        if not on:
+            return attr
+        return self.T.hi(attr) if self.T else attr | curses.A_REVERSE
+
+    def chip(self):
+        return self.C.get("chip", self.C["cyan"] | curses.A_REVERSE | curses.A_BOLD)
+
+    def retheme(self):
+        if self.T and self.T.maybe_reload():
+            self.scr.clear()
+
+    def put(self, y, x, s, attr=0):
+        H, W = self.scr.getmaxyx()
+        if y < 0 or y >= H or x >= W or x < 0:
+            return
+        try:
+            self.scr.addstr(y, x, fit(s, W - x), attr)
+        except curses.error:
+            pass
+
+    def size_col(self, n):
+        if n is None:
+            return self.C["dim"]
+        if n >= 10 << 30:
+            return self.C["red"] | curses.A_BOLD
+        if n >= 1 << 30:
+            return self.C["yellow"]
+        if n >= 100 << 20:
+            return self.C["green"]
+        return self.C["dim"]
+
+    @staticmethod
+    def bar(frac, w):
+        frac = max(0.0, min(1.0, frac))
+        e = int(round(frac * w * 8))
+        s = "█" * (e // 8)
+        if e % 8 and len(s) < w:
+            s += " ▏▎▍▌▋▊▉"[e % 8]
+        return s.ljust(w)
+
+    def banner(self, y, x, reveal=None):
+        grad = [self.C.get("primary", self.C["blue"]), self.C.get("secondary", self.C["cyan"]),
+                self.C.get("tertiary", self.C["magenta"])]
+        for r, line in enumerate(BANNER):
+            for c, ch in enumerate(line):
+                if ch == " ":
+                    continue
+                g = grad[min(2, c * 3 // len(line))] | curses.A_BOLD
+                if reveal is not None and reveal[r][c] > time.time():
+                    self.put(y + r, x + c, random.choice(NOISE), self.C["dim"])
+                else:
+                    self.put(y + r, x + c, ch, g)
+
+    def box(self, lines, title, colour, width=None):
+        H, W = self.scr.getmaxyx()
+        w = min(W - 4, width or max(swidth(t) for t, _ in lines) + 6, 90)
+        w = max(w, swidth(title) + 8)
+        h = len(lines) + 4
+        y0, x0 = max(0, (H - h) // 2), max(0, (W - w) // 2)
+        c = colour
+        tl, tr, bl, br = self.T.corners if self.T else "╭╮╰╯"
+        self.put(y0, x0, tl + "─ " + title + " " + "─" * (w - swidth(title) - 5) + tr, c | curses.A_BOLD)
+        for i in range(1, h - 1):
+            self.put(y0 + i, x0, "│" + " " * (w - 2) + "│", c)
+        self.put(y0 + h - 1, x0, bl + "─" * (w - 2) + br, c)
+        for i, (t, a) in enumerate(lines):
+            self.put(y0 + 2 + i, x0 + 3, fit(t, w - 6), a)
+        return y0, x0, w, h
+
+    # ── scan screen ────────────────────────────────────────────────────────
+    def scan_screen(self, path):
+        job = Job("scan", path=path, mounts=self.mounts)
+        job.start()
+        now = time.time()
+        reveal = [[now + random.uniform(0.05, 0.8) for _ in line] for line in BANNER]
+        dust, swept, cycle = None, 0, -1
+        H, W = self.scr.getmaxyx()
+        top = max(1, H // 2 - 7)
+        self.scr.timeout(33)
+        while not job.finished:
+            H, W = self.scr.getmaxyx()
+            self.retheme()
+            self.scr.erase()
+            top = max(1, H // 2 - 7)
+            self.banner(top, (W - swidth(BANNER[0])) // 2, None if self.plain else reveal)
+            S = job.scan
+            fw = max(20, min(60, W - 10))
+            fx = (W - fw) // 2
+            fy = top + 9
+            if not self.plain:
+                t = time.time() - now
+                x = int((t * 22) % (fw + 8)) - 4
+                c = int((t * 22) // (fw + 8))
+                if c != cycle:  # new pass: fresh dust on the floor
+                    cycle, swept = c, 0
+                    dust = [random.choice(" ··.,:'") if random.random() < 0.5 else " " for _ in range(fw)]
+                for i in range(fw):
+                    if i < x + 4 and dust[i] != " ":
+                        dust[i] = " "
+                        swept += 1
+                    if dust[i] != " ":
+                        self.put(fy, fx + i, dust[i], self.C["yellow"] | curses.A_DIM)
+                pile = " .:░▒▓"[min(5, swept // 4)]
+                if 0 <= x + 5 < fw:
+                    self.put(fy, fx + x + 5, pile, self.C["yellow"])
+                if x + 5 >= fw - 1:
+                    self.put(fy - 1, fx + fw - 1, random.choice(SPARKS), self.C["magenta"] | curses.A_BOLD)
+                for dy, dx, ch in ((-3, -1, "╲"), (-2, 0, "╲"), (-1, 1, "╲")):
+                    if 0 <= x + dx < fw:
+                        self.put(fy + dy, fx + x + dx, ch, self.C["cyan"])
+                brist = "▞▚▞▚" if int(t * 10) % 2 else "▚▞▚▞"
+                for i, ch in enumerate(brist):
+                    if 0 <= x + i < fw:
+                        self.put(fy, fx + x + i, ch, self.C["magenta"])
+            self.put(fy + 1, fx, "▔" * fw, self.C["dim"])
+            if S:
+                sp = SPIN[int(time.time() * 12) % len(SPIN)]
+                line = f"{sp} sweeping {tilde(path)}  ·  {S.files:,} files  ·  {human(S.bytes)}"
+                self.put(fy + 3, (W - swidth(line)) // 2, line, self.C["white"] | curses.A_BOLD)
+                cur = fit(tilde(S.current), fw)
+                self.put(fy + 4, (W - swidth(cur)) // 2, cur, self.C["dim"])
+                if S.big[0]:
+                    b = f"biggest file so far  {human(S.big[0])}  {tilde(S.big[1])}"
+                    b = fit(b, fw)
+                    self.put(fy + 6, (W - swidth(b)) // 2, b, self.C["dim"])
+            self.put(H - 1, 2, "q quit", self.C["dim"])
+            self.scr.refresh()
+            if self.scr.getch() in (ord("q"), 27):
+                job.scan.cancel = True
+                job.join()
+                return False
+        self.root = self.cwd = job.node
+        self.errors = job.scan.errors
+        # let the banner finish revealing if the scan was quick
+        while not self.plain and time.time() < max(max(r) for r in reveal) + 0.15:
+            self.banner(top, (W - swidth(BANNER[0])) // 2, reveal)
+            self.scr.refresh()
+            time.sleep(0.03)
+        msg = f"swept {self.root.files:,} files · {human(self.root.size)}"
+        if self.errors:
+            msg += f" · {self.errors} unreadable skipped"
+        self.say(msg, "green", sparkle=True)
+        return True
+
+    # ── tree bookkeeping ───────────────────────────────────────────────────
+    def find(self, path):
+        rel = os.path.relpath(path, self.root.path)
+        if rel == ".":
+            return self.root
+        if rel.startswith(".."):
+            return None
+        n = self.root
+        for part in rel.split(os.sep):
+            n = n.children.get(part)
+            if n is None:
+                return None
+        return n
+
+    @staticmethod
+    def bubble(node, dsize, dfiles):
+        while node is not None:
+            node.size = max(0, node.size + dsize)
+            node.files = max(0, node.files + dfiles)
+            node = node.parent
+
+    def tree_remove(self, path, size, kind):
+        parent = self.find(os.path.dirname(path))
+        if parent is None:
+            return
+        if kind in "dx":
+            ch = parent.children.pop(os.path.basename(path), None)
+            if ch:
+                self.bubble(parent, -ch.size, -ch.files)
+        else:
+            self.bubble(parent, -(size or 0), -1)
+
+    def tree_refresh(self, path):
+        """Re-measure one path after something changed it."""
+        parent = self.find(os.path.dirname(path))
+        if parent is None:
+            return
+        name = os.path.basename(path)
+        old = parent.children.pop(name, None)
+        if old:
+            self.bubble(parent, -old.size, -old.files)
+        if os.path.isdir(path) and not os.path.islink(path):
+            n = scan_dir(path, name, parent, ScanState(self.mounts))
+            parent.children[name] = n
+            self.bubble(parent, n.size, n.files)
+        elif os.path.lexists(path) and not old:
+            pass  # a file: its size is read fresh from disk in the listing
+
+    def attached(self, node):
+        while node.parent is not None:
+            if node.parent.children.get(node.name) is not node:
+                return False
+            node = node.parent
+        return node is self.root
+
+    # ── listing ────────────────────────────────────────────────────────────
+    def entries(self):
+        k = id(self.cwd)
+        if k not in self.cache:
+            self.cache[k] = list_dir(self.cwd, self.mounts)
+        lst = self.cache[k]
+        if SORTS[self.sort] == "size":
+            lst.sort(key=lambda e: (e.size is None, -(e.size or 0), e.name.lower()))
+        elif SORTS[self.sort] == "oldest":
+            lst.sort(key=lambda e: (e.mtime or 1e18, e.name.lower()))
+        else:
+            lst.sort(key=lambda e: e.name.lower())
+        return lst
+
+    def cursor(self):
+        return self.pos.setdefault(id(self.cwd), [0, 0])
+
+    def say(self, text, colour="white", sparkle=False):
+        self.status = (text, colour, time.time(), sparkle and not self.plain)
+
+    # ── main screen ────────────────────────────────────────────────────────
+    def draw(self):
+        self.retheme()
+        self.frame += 1
+        H, W = self.scr.getmaxyx()
+        self.scr.erase()
+        if W < 60 or H < 12:
+            self.put(0, 0, "sweep needs at least 60×12 · make the window bigger", self.C["yellow"])
+            self.scr.refresh()
+            return
+        self.banner(0, 1)
+        bx = swidth(BANNER[0]) + 4
+        for i, (label, path) in enumerate((("home", HOME), ("storage", STORAGE))):
+            d = disk(path)
+            if label == "storage" and not storage_ready():
+                self.put(i, bx, f"{GLYPH['m']} storage  not mounted · moving is off", self.C["red"])
+                continue
+            if not d:
+                continue
+            total, free = d
+            used = (total - free) / total if total else 0
+            col = self.C["red"] if used > .9 else self.C["yellow"] if used > .75 else self.C["green"]
+            bw = max(8, min(28, W - bx - 40))
+            self.put(i, bx, f"{GLYPH['m']} {label:<8}", self.C["white"] | curses.A_BOLD)
+            self.put(i, bx + 11, "▕" + self.bar(used, bw) + "▏", col)
+            self.put(i, bx + 14 + bw, f"{used * 100:3.0f}%  {human(free)} free of {human(total)}", col)
+        info = f"{tilde(self.root.path)} · {self.root.files:,} files · {human(self.root.size)}"
+        self.put(2, bx, info, self.C["dim"])
+        if self.marks:
+            ms = f"● {len(self.marks)} marked · {human(sum(e.size or 0 for e in self.marks.values()))}"
+            self.put(2, W - swidth(ms) - 2, ms, self.C["magenta"] | curses.A_BOLD)
+
+        # breadcrumb rule
+        crumb = f" {tilde(self.cwd.path)}/ "
+        right = f" {human(self.cwd.size)} · sort: {SORTS[self.sort]} "
+        self.put(3, 0, "─" * W, self.C["dim"])
+        self.put(3, 2, fit(crumb, W - swidth(right) - 6), self.C["cyan"] | curses.A_BOLD)
+        self.put(3, W - swidth(right) - 2, right, self.C["dim"])
+
+        lst = self.entries()
+        cur = self.cursor()
+        rows = H - 6
+        if lst:
+            cur[0] = max(0, min(cur[0], len(lst) - 1))
+            if cur[0] < cur[1]:
+                cur[1] = cur[0]
+            if cur[0] >= cur[1] + rows:
+                cur[1] = cur[0] - rows + 1
+        total = max(1, self.cwd.size)
+        for i, e in enumerate(lst[cur[1]:cur[1] + rows]):
+            y = 4 + i
+            sel = cur[1] + i == cur[0]
+            if sel:
+                self.put(y, 0, " " * W, self.hl(0))
+            marked = e.path in self.marks
+            self.put(y, 1, "●" if marked else " ", self.hl(self.C["magenta"] | curses.A_BOLD, sel))
+            sc = self.size_col(e.size)
+            self.put(y, 3, f"{human(e.size):>6}", self.hl(sc, sel))
+            frac = (e.size or 0) / total
+            self.put(y, 10, self.bar(frac, 10), self.hl(sc, sel))
+            self.put(y, 21, f"{frac * 100:3.0f}%" if e.size is not None else "   ·", self.hl(self.C["dim"], sel))
+            icon = GLYPH.get(e.kind, " ")
+            icol = {"d": self.C["blue"], "l": self.C["cyan"], "m": self.C["dim"],
+                    "x": self.C["red"]}.get(e.kind, self.C["white"])
+            self.put(y, 27, icon, self.hl(icol, sel))
+            a = age(e.mtime)
+            self.put(y, W - 7, f"{a:>6}", self.hl(self.C["dim"], sel))
+            tag = e.tag
+            name_w = W - 7 - 30
+            if tag:
+                tw = swidth(tag[0])
+                if name_w - tw - 2 >= 14:
+                    self.put(y, W - 8 - tw, tag[0], self.hl(self.C[tag[1]], sel))
+                    name_w -= tw + 2
+            name = e.name + ("/" if e.kind == "d" else "")
+            nattr = curses.A_BOLD if e.kind == "d" or marked else 0
+            if marked:
+                nattr |= self.C["magenta"]
+            self.put(y, 29, fit(name, name_w), self.hl(nattr, sel))
+        if not lst:
+            self.put(5, 4, "(empty)", self.C["dim"])
+        if len(lst) > rows:  # scroll thumb
+            th = max(1, rows * rows // len(lst))
+            ty = 4 + (rows - th) * cur[1] // max(1, len(lst) - rows)
+            for i in range(rows):
+                self.put(4 + i, W - 1, "┃" if ty <= 4 + i < ty + th else "│", self.C["dim"])
+
+        # status + key hints
+        self.put(H - 2, 0, "─" * W, self.C["dim"])
+        if self.status:
+            text, col, t0, spark = self.status
+            age_s = time.time() - t0
+            if age_s < 12:
+                x = 2
+                if spark and age_s < 1.6:
+                    for k in range(3):
+                        self.put(H - 2, x + k, random.choice(SPARKS),
+                                 self.C[random.choice(["magenta", "cyan", "yellow"])] | curses.A_BOLD)
+                    x += 4
+                self.put(H - 2, x, f" {text} ", self.C[col] | curses.A_BOLD)
+                if spark and age_s < 1.6:
+                    xe = x + swidth(text) + 3
+                    for k in range(3):
+                        self.put(H - 2, xe + k, random.choice(SPARKS),
+                                 self.C[random.choice(["magenta", "cyan", "yellow"])] | curses.A_BOLD)
+        keys = [("␣", "mark"), ("m", "move"), ("M", "move+link"), ("d", "delete"), ("b", "bring back"),
+                ("⏎", "open"), ("⌫", "up"), ("o", "sort"), ("r", "rescan"), ("x", "system"),
+                ("?", "help"), ("q", "quit")]
+        x = 1
+        for k, label in keys:
+            need = swidth(k) + swidth(label) + 4
+            if x + need >= W:
+                break
+            self.put(H - 1, x, f" {k} ", self.chip())
+            self.put(H - 1, x + swidth(k) + 2, f" {label}", self.C["dim"])
+            x += need
+        self.scr.refresh()
+
+    # ── actions ────────────────────────────────────────────────────────────
+    def current(self):
+        lst = self.entries()
+        if not lst:
+            return None
+        return lst[self.cursor()[0]]
+
+    def targets(self, kinds):
+        items = list(self.marks.values()) or ([self.current()] if self.current() else [])
+        bad = [e for e in items if e.kind not in kinds or e.path in (HOME, STORAGE)
+               or under(e.path, STORAGE)]
+        items = [e for e in items if e not in bad]
+        paths = {e.path for e in items}
+        # drop anything already covered by a marked parent
+        items = [e for e in items if not any(under(e.path, p) and e.path != p for p in paths)]
+        return items, bad
+
+    def summary_lines(self, items):
+        lines = []
+        for e in sorted(items, key=lambda e: -(e.size or 0))[:6]:
+            lines.append((f"{human(e.size):>6}  {GLYPH.get(e.kind, ' ')} {tilde(e.path)}",
+                          self.size_col(e.size)))
+        if len(items) > 6:
+            lines.append((f"        … and {len(items) - 6} more", self.C["dim"]))
+        return lines
+
+    def ask(self, lines, title, colour, keys):
+        self.draw()
+        self.box(lines, title, colour)
+        self.scr.refresh()
+        self.scr.timeout(-1)
+        ch = self.scr.getch()
+        self.scr.timeout(50)
+        return chr(ch) if 0 < ch < 256 and chr(ch) in keys else None
+
+    def do_move(self, link):
+        if not storage_ready():
+            return self.say("~/storage isn't mounted · nothing to move to", "red")
+        items, bad = self.targets("df")
+        if not items:
+            return self.say("nothing movable here" + (" (links/drives are skipped)" if bad else ""), "yellow")
+        total = sum(e.size or 0 for e in items)
+        _, free = disk(STORAGE)
+        L = self.summary_lines(items)
+        L.append(("", 0))
+        if len(items) == 1:
+            L.append((f"  →  {tilde(unique(dest_for(items[0].path)))}", self.C["cyan"] | curses.A_BOLD))
+        else:
+            L.append(("  →  same paths under ~/storage", self.C["cyan"] | curses.A_BOLD))
+        L.append((f"  frees ~{human(total)} on home · storage {human(free)} → {human(max(0, free - total))} free",
+                  self.C["white"]))
+        if link:
+            L.append(("  a link stays behind, so apps still find it", self.C["green"]))
+        elif any(e.name.startswith(".") or under(e.path, HOME + "/.") for e in items):
+            L.append(("  ⚠ hidden/app folders: programs expect these here · M keeps a link",
+                      self.C["yellow"]))
+        if bad:
+            L.append((f"  skipping {len(bad)} link/drive item(s)", self.C["dim"]))
+        L.append(("", 0))
+        L.append(("  y go    any other key cancels", self.C["dim"]))
+        if self.ask(L, "move + link to storage" if link else "move to storage",
+                    self.C["cyan"], "yY") is None:
+            return self.say("cancelled", "dim")
+        self.run_job(Job("move", items, link=link))
+
+    def do_delete(self):
+        items, bad = self.targets("dfl")
+        if not items:
+            return self.say("nothing deletable here", "yellow")
+        total = sum(e.size or 0 for e in items if e.kind != "l")
+        danger = [e for e in items if any(under(p, e.path) or under(e.path, p) for p in SECRET)
+                  or (any(under(p, e.path) for p in PROTECTED))
+                  or (under(e.path, HOME + "/.config") and not (e.tag and "cache" in e.tag[0]))]
+        L = self.summary_lines(items)
+        L.append(("", 0))
+        L.append((f"  frees ~{human(total)} · this can't be undone", self.C["white"]))
+        if any(e.kind == "l" for e in items):
+            L.append(("  links: only the link goes, not what it points to", self.C["dim"]))
+        if danger:
+            L.append((f"  ⚠ includes config/keys/documents: {tilde(danger[0].path)}",
+                      self.C["red"] | curses.A_BOLD))
+            L.append(("", 0))
+            L.append(("  Y (shift) really delete    any other key cancels", self.C["red"]))
+            keys = "Y"
+        else:
+            L.append(("", 0))
+            L.append(("  y delete    any other key cancels", self.C["dim"]))
+            keys = "yY"
+        if self.ask(L, "delete forever", self.C["red"], keys) is None:
+            return self.say("cancelled · nothing deleted", "dim")
+        self.run_job(Job("delete", items))
+
+    def do_back(self):
+        items, _ = self.targets("l")
+        items = [e for e in items if e.target and under(e.target, STORAGE) and os.path.exists(e.target)]
+        if not items:
+            return self.say("b works on links that point into ~/storage", "yellow")
+        for e in items:
+            e.size, _ = apparent(e.target)
+        L = self.summary_lines(items)
+        L.append(("", 0))
+        L.append(("  ←  copied back from ~/storage, link replaced by the real thing", self.C["cyan"]))
+        L.append(("", 0))
+        L.append(("  y bring back    any other key cancels", self.C["dim"]))
+        if self.ask(L, "bring back from storage", self.C["cyan"], "yY") is None:
+            return self.say("cancelled", "dim")
+        self.run_job(Job("back", items))
+
+    def run_job(self, job):
+        before = disk(HOME)
+        job.start()
+        self.scr.timeout(50)
+        while not job.finished:
+            try:
+                self.draw()
+                self.job_box(job)
+                self.scr.refresh()
+                if self.scr.getch() == 27:
+                    job.cancel = True
+            except KeyboardInterrupt:
+                job.cancel = True
+        freed = 0
+        if job.kind in ("delete", "move"):
+            for r in job.results:
+                e = r[0] if isinstance(r, tuple) else r
+                self.tree_remove(e.path, e.size, e.kind)
+                if e.kind != "l":
+                    freed += e.size or 0
+        for r in job.results if job.kind == "back" else ():
+            self.tree_refresh(r[0].path)
+        for p in job.rescan:
+            self.tree_refresh(p)
+        self.cache.clear()
+        self.marks.clear()
+        while not self.attached(self.cwd):
+            self.cwd = self.cwd.parent
+        verb = {"delete": "freed", "move": "moved", "back": "brought back"}[job.kind]
+        n = len(job.results)
+        if job.errors and not n:
+            self.say(job.errors[0], "red")
+        elif job.errors:
+            self.say(f"{verb} {n} item(s), but {len(job.errors)} problem(s): {job.errors[0]}", "yellow")
+        elif job.kind == "back":
+            self.say(f"{verb} {n} item(s) · home has {human(disk(HOME)[1])} free", "green", sparkle=True)
+        else:
+            after = disk(HOME)
+            tail = f" · home now {human(after[1])} free" if after else ""
+            if after and before and after[1] - before[1] < freed * 0.5:
+                tail += " (btrfs/snapper can take a while to hand it back · x)"
+            self.say(f"{verb} {human(freed)}{tail}", "green", sparkle=True)
+
+    def job_box(self, job):
+        sp = SPIN[int(time.time() * 12) % len(SPIN)]
+        el = time.time() - job.t0
+        if job.kind == "delete":
+            L = [(f"{sp} {job.cur}", self.C["white"] | curses.A_BOLD),
+                 (f"   {job.files:,} files removed · {el:.0f}s", self.C["dim"]),
+                 ("", 0), ("esc stop (what's gone stays gone)", self.C["dim"])]
+            return self.box(L, "deleting", self.C["red"], width=72)
+        title = {"move": "moving to storage", "back": "bringing back", "scan": "rescanning"}[job.kind]
+        if job.kind == "scan":
+            S = job.scan
+            L = [(f"{sp} {tilde(S.current) if S else ''}", self.C["white"]),
+                 (f"   {S.files if S else 0:,} files · {human(S.bytes if S else 0)}", self.C["dim"])]
+            return self.box(L, title, self.C["cyan"], width=72)
+        if job.phase == "measuring":
+            L = [(f"{sp} measuring {job.cur}", self.C["white"]),
+                 (f"   {human(job.total)} so far", self.C["dim"]), ("", 0),
+                 ("esc cancel", self.C["dim"])]
+            return self.box(L, title, self.C["cyan"], width=72)
+        frac = job.done / job.total if job.total else 1
+        bw = 46
+        speed = job.done / max(0.1, time.time() - job.tcopy)
+        eta = (job.total - job.done) / speed if speed > 1 else 0
+        if self.plain:
+            road = ""
+        else:  # the little truck hauls your stuff along the bar, puffing dust
+            tx = int(frac * (bw - 1))
+            puff = "".join(random.choice(" ·∙˙") for _ in range(min(3, tx)))
+            road = " " * max(0, tx - len(puff)) + puff + TRUCK
+        L = [(f"{sp} {job.phase} · {job.cur}", self.C["white"]),
+             (road, self.C["yellow"] | curses.A_BOLD),
+             (self.bar(frac, bw) + f" {frac * 100:3.0f}%", self.C["cyan"] | curses.A_BOLD),
+             (f"{human(job.done)} of {human(job.total)} · {human(speed)}/s · "
+              f"{int(eta) // 60}:{int(eta) % 60:02d} left · {job.files:,} files", self.C["dim"]),
+             ("", 0), ("esc cancel · the original stays until the copy is safe", self.C["dim"])]
+        return self.box(L, title, self.C["cyan"], width=72)
+
+    def rescan(self, node):
+        job = Job("scan", path=node.path, mounts=self.mounts)
+        job.start()
+        while not job.finished:
+            self.draw()
+            self.job_box(job)
+            self.scr.refresh()
+            if self.scr.getch() == 27:
+                job.scan.cancel = True
+        new = job.node
+        if node.parent is None:
+            new.name = node.name
+            self.root = new
+        else:
+            new.name, new.parent = node.name, node.parent
+            node.parent.children[node.name] = new
+            self.bubble(node.parent, new.size - node.size, new.files - node.files)
+        self.cwd = new
+        self.cache.clear()
+        self.say(f"rescanned {tilde(new.path)} · {human(new.size)}", "green")
+
+    def help(self):
+        C = self.C
+        L = [("move around   ↑↓ / j k · PgUp PgDn · g G", C["white"]),
+             ("open / up     ⏎ → l   /   ⌫ ← h", C["white"]),
+             ("mark          ␣ toggles · a marks all here · u clears marks", C["white"]),
+             ("              actions use the marks, or the highlighted row if none", C["dim"]),
+             ("m             move to ~/storage (same relative path)", C["cyan"]),
+             ("M             move and leave a link behind, so apps keep working", C["cyan"]),
+             ("b             bring a linked item back from storage", C["cyan"]),
+             ("d             delete (asks first; config/keys need shift-Y)", C["red"]),
+             ("o  r  x       sort size/oldest/name · rescan folder · system cleanups", C["white"]),
+             ("", 0),
+             ("hints:  green = safe to delete, comes back by itself", C["green"]),
+             ("        yellow = build output, rebuild with the project's tool", C["yellow"]),
+             ("        cyan = good candidate for storage", C["cyan"]),
+             ("", 0),
+             ("Sizes are blocks on disk. /home has snapper snapshots, so deleted", C["dim"]),
+             ("files can keep their space until the snapshots expire (see x).", C["dim"])]
+        self.ask(L, "sweep · help", self.C["magenta"], "")
+
+    def extras(self):
+        self.draw()
+        self.box([("⠿ looking around outside home…", self.C["white"])], "system", self.C["yellow"])
+        self.scr.refresh()
+        rows = gather_extras()
+        sel = 0
+        while True:
+            self.draw()
+            L = []
+            for i, (what, info, cmd, desc) in enumerate(rows):
+                head = f"{what:<17}{info:<23}" if what or info else " " * 40
+                L.append((f"{head}  $ {cmd}", self.hl(self.C["yellow"] | curses.A_BOLD, True) if i == sel
+                          else self.C["white"]))
+                L.append((" " * 42 + desc, self.C["dim"]))
+            L.append(("", 0))
+            L.append(("↑↓ pick · ⏎ run it here (sudo asks for your password) · esc close", self.C["dim"]))
+            self.box(L, "system cleanups (outside home)", self.C["yellow"])
+            self.scr.refresh()
+            self.scr.timeout(-1)
+            ch = self.scr.getch()
+            self.scr.timeout(50)
+            if ch in (curses.KEY_UP, ord("k")):
+                sel = (sel - 1) % len(rows)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                sel = (sel + 1) % len(rows)
+            elif ch in (10, 13, curses.KEY_ENTER):
+                self.shell(rows[sel][2])
+                rows = gather_extras()
+            elif ch in (27, ord("q"), ord("x")):
+                return
+
+    def shell(self, cmd):
+        curses.def_prog_mode()
+        curses.endwin()
+        print(f"\n\033[36m── sweep ── running: \033[1m{cmd}\033[0m\n")
+        try:
+            subprocess.call(cmd, shell=True)
+        except KeyboardInterrupt:
+            pass
+        try:
+            input("\n\033[2m[enter] back to sweep\033[0m ")
+        except (EOFError, KeyboardInterrupt):
+            pass
+        curses.reset_prog_mode()
+        curses.curs_set(0)
+        self.scr.refresh()
+        self.say(f"ran {cmd}", "green")
+
+    # ── main loop ──────────────────────────────────────────────────────────
+    def run(self):
+        if not self.scan_screen(self.root_path):
+            return
+        self.scr.timeout(50)
+        while True:
+            self.draw()
+            ch = self.scr.getch()
+            if ch == -1:
+                continue
+            lst = self.entries()
+            cur = self.cursor()
+            H, _ = self.scr.getmaxyx()
+            page = max(1, H - 7)
+            if ch in (ord("q"),):
+                return
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                cur[0] = min(len(lst) - 1, cur[0] + 1)
+            elif ch in (curses.KEY_UP, ord("k")):
+                cur[0] = max(0, cur[0] - 1)
+            elif ch == curses.KEY_NPAGE:
+                cur[0] = min(len(lst) - 1, cur[0] + page)
+            elif ch == curses.KEY_PPAGE:
+                cur[0] = max(0, cur[0] - page)
+            elif ch in (curses.KEY_HOME, ord("g")):
+                cur[0] = 0
+            elif ch in (curses.KEY_END, ord("G")):
+                cur[0] = max(0, len(lst) - 1)
+            elif ch in (10, 13, curses.KEY_ENTER, curses.KEY_RIGHT, ord("l")):
+                e = self.current()
+                if e and e.kind == "d":
+                    if e.node is None:  # appeared after the scan: measure it now
+                        self.tree_refresh(e.path)
+                        self.cache.clear()
+                        e.node = self.cwd.children.get(e.name)
+                    if e.node:
+                        self.cwd = e.node
+                elif e and e.kind == "m":
+                    self.say("that's another drive · run `sweep ~/storage` to look inside", "dim")
+                elif e and e.kind == "x":
+                    self.say("no permission to read that folder", "red")
+            elif ch in (curses.KEY_BACKSPACE, 127, 8, curses.KEY_LEFT, ord("h")):
+                if self.cwd.parent is not None:
+                    child = self.cwd
+                    self.cwd = self.cwd.parent
+                    for i, e in enumerate(self.entries()):
+                        if e.name == child.name:
+                            self.cursor()[0] = i
+            elif ch == ord(" "):
+                e = self.current()
+                if e:
+                    if e.path in self.marks:
+                        del self.marks[e.path]
+                    elif e.kind in "dfl":
+                        self.marks[e.path] = e
+                    cur[0] = min(len(lst) - 1, cur[0] + 1)
+            elif ch == ord("a"):
+                here = [e for e in lst if e.kind in "dfl"]
+                if all(e.path in self.marks for e in here):
+                    for e in here:
+                        self.marks.pop(e.path, None)
+                else:
+                    for e in here:
+                        self.marks[e.path] = e
+            elif ch == ord("u"):
+                self.marks.clear()
+                self.say("marks cleared", "dim")
+            elif ch == ord("m"):
+                self.do_move(link=False)
+            elif ch == ord("M"):
+                self.do_move(link=True)
+            elif ch == ord("d") or ch == curses.KEY_DC:
+                self.do_delete()
+            elif ch == ord("b"):
+                self.do_back()
+            elif ch == ord("o"):
+                self.sort = (self.sort + 1) % len(SORTS)
+                self.say(f"sorted by {SORTS[self.sort]}", "dim")
+            elif ch == ord("r"):
+                self.rescan(self.cwd)
+            elif ch == ord("x"):
+                self.extras()
+            elif ch == ord("?"):
+                self.help()
+
+
+# ── plain list mode ─────────────────────────────────────────────────────────
+
+def top_mode(path, n):
+    S = ScanState(read_mounts() - {path})
+    tty = sys.stderr.isatty()
+    t = None
+    if tty:
+        def spin():
+            i = 0
+            while not S.cancel:
+                sys.stderr.write(f"\r\033[2K{SPIN[i % 10]} sweeping… {S.files:,} files · {human(S.bytes)}")
+                sys.stderr.flush()
+                i += 1
+                time.sleep(0.08)
+            sys.stderr.write("\r\033[2K")
+        t = threading.Thread(target=spin, daemon=True)
+        t.start()
+    root = scan_dir(path, path, None, S)
+    S.cancel = True
+    if t:
+        t.join()
+    items = []
+    for e in list_dir(root, S.mounts):
+        if e.size:
+            items.append(e)
+    items.sort(key=lambda e: -e.size)
+    color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    print(f"{tilde(path)}  {human(root.size)}  ({root.files:,} files)")
+    for e in items[:n]:
+        tag = f"  [{e.tag[0]}]" if e.tag else ""
+        line = f"{human(e.size):>6}  {e.size * 100 / max(1, root.size):3.0f}%  {e.name}{'/' if e.kind == 'd' else ''}{tag}"
+        print(f"\033[1m{line}\033[0m" if color and e.size >= 1 << 30 else line)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="See what's eating the disk; move it to ~/storage or delete it.")
+    ap.add_argument("path", nargs="?", default=HOME)
+    ap.add_argument("--top", action="store_true", help="print the biggest items and exit")
+    ap.add_argument("-n", type=int, default=25, help="how many items --top prints")
+    ap.add_argument("--plain", action="store_true", help="no animations")
+    a = ap.parse_args()
+    path = os.path.realpath(os.path.expanduser(a.path))
+    if not os.path.isdir(path):
+        sys.exit(f"sweep: {a.path} is not a folder")
+    sys.setrecursionlimit(20000)
+    if a.top or not sys.stdout.isatty():
+        return top_mode(path, a.n)
+    plain = a.plain or bool(os.environ.get("NO_COLOR"))
+    os.environ.setdefault("ESCDELAY", "25")
+    try:
+        curses.wrapper(lambda scr: App(scr, path, plain).run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,108 @@
+{
+    "layer": "top",
+    "position": "top",
+    "height": 34,
+    "spacing": 4,
+    "margin-top": 6,
+    "margin-left": 10,
+    "margin-right": 10,
+
+    "modules-left": ["hyprland/workspaces", "hyprland/window"],
+    "modules-center": ["clock"],
+    "modules-right": ["custom/cpu-spark", "custom/mem-spark", "custom/temp-spark", "disk", "pulseaudio", "network", "bluetooth", "custom/claude-usage", "custom/crackhead", "tray"],
+
+    "hyprland/workspaces": {
+        "format": "{icon}",
+        "format-icons": {
+            "active": "●",
+            "default": "○"
+        }
+    },
+
+    "hyprland/window": {
+        "format": "{}",
+        "max-length": 40
+    },
+
+    "clock": {
+        "format": "{:%a %d %b  %H:%M}",
+        "tooltip-format": "<big>{:%Y %B}</big>\n<tt><small>{calendar}</small></tt>"
+    },
+
+    "pulseaudio": {
+        "format": "{icon} {volume}%",
+        "format-muted": "婢 muted",
+        "format-icons": {
+            "default": ["", "", ""]
+        },
+        "on-click": "pamixer -t"
+    },
+
+    "network": {
+        "format-wifi": " {essid} ({signalStrength}%)",
+        "format-ethernet": " connected",
+        "format-disconnected": "睊 offline",
+        "tooltip-format": "{ifname}: {ipaddr}",
+        "on-click": "kitty --class floating-nmtui -e nmtui"
+    },
+
+    "custom/cpu-spark": {
+        "exec": "~/.local/bin/waybar-sparkline.sh cpu",
+        "return-type": "json",
+        "interval": 2,
+        "tooltip": true,
+        "on-click": "kitty --class floating-htop -e sh -c 'command -v btop >/dev/null && exec btop || exec htop'"
+    },
+
+    "custom/mem-spark": {
+        "exec": "~/.local/bin/waybar-sparkline.sh memory",
+        "return-type": "json",
+        "interval": 3,
+        "tooltip": true,
+        "on-click": "kitty --class floating-htop -e sh -c 'command -v btop >/dev/null && exec btop || exec htop'"
+    },
+
+    "custom/temp-spark": {
+        "exec": "~/.local/bin/waybar-sparkline.sh temp",
+        "return-type": "json",
+        "interval": 3,
+        "tooltip": true,
+        "on-click": "kitty --class floating-htop -e sh -c 'command -v btop >/dev/null && exec btop || exec htop'"
+    },
+
+    "disk": {
+        "format": " {percentage_used}%",
+        "path": "/",
+        "tooltip-format": "Disk (/): {used} / {total} ({percentage_used}%)",
+        "interval": 30
+    },
+
+    "bluetooth": {
+        "format": " {status}",
+        "format-connected": " {device_alias}",
+        "format-off": " off",
+        "on-click": "blueman-manager",
+        "on-click-right": "kitty --class floating-bluetuith -e bluetuith"
+    },
+
+    "custom/claude-usage": {
+        "exec": "~/.local/bin/claude-usage.sh",
+        "return-type": "json",
+        "interval": 30,
+        "tooltip": true,
+        "on-click": "kitty --class claude -e claude"
+    },
+
+    "custom/crackhead": {
+        "exec": "~/.local/bin/crackhead-mode.sh",
+        "on-click": "~/.local/bin/crackhead-mode.sh toggle",
+        "return-type": "json",
+        "interval": 5,
+        "tooltip": true
+    },
+
+    "tray": {
+        "icon-size": 16,
+        "spacing": 8
+    }
+}

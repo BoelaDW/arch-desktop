@@ -1,0 +1,61 @@
+configuration {
+    modi: "drun,run,window";
+    show-icons: true;
+    font: "JetBrainsMono Nerd Font 11";
+    display-drun: "apps";
+    display-run: "run";
+    display-window: "window";
+}
+
+/* Colors come from the shared theme folder (see ~/.config/theme/colors.conf);
+   regenerated from the current wallpaper by matugen/wallpaper-theme.sh by default. */
+@import "__HOME__/.config/theme/rofi.rasi"
+
+* {
+    background-color: transparent;
+    text-color: @fg0;
+}
+
+window {
+    background-color: @bg0;
+    border: 2px;
+    border-color: @accent;
+    border-radius: 12px;
+    width: 32%;
+    padding: 12px;
+}
+
+mainbox {
+    children: [inputbar, listview];
+}
+
+inputbar {
+    background-color: @bg1;
+    border-radius: 8px;
+    padding: 8px 12px;
+    margin: 0 0 10px 0;
+}
+
+prompt {
+    text-color: @fg0;
+    padding: 0 8px 0 0;
+}
+
+entry {
+    text-color: @fg0;
+}
+
+listview {
+    lines: 8;
+    scrollbar: false;
+}
+
+element {
+    padding: 6px 10px;
+    border-radius: 8px;
+}
+
+element selected {
+    background-color: @accent;
+    text-color: @bg0;
+}

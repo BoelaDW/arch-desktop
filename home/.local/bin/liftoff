@@ -1,0 +1,1432 @@
+#!/usr/bin/env python3
+"""
+liftoff - app launcher (SUPER+SPACE opens it in a floating window).
+
+  liftoff            the launcher
+  liftoff --plain    same, no animations
+  liftoff --stay     don't close when the window loses focus
+  liftoff --list     print every app it knows and exit
+
+Reads the .desktop files in ~/.local/share/applications and $XDG_DATA_DIRS,
+the same apps rofi's drun mode showed. Remembers what you open (seeded from
+rofi's old history) so your usual apps float to the top.
+
+Type to search: name, generic name, keywords, category and command all count.
+  =2*pi          calculator, enter copies the answer
+  >cmd args      run a shell command
+  ?words         search the web
+  nothing found  enter runs what you typed as a command
+"""
+import argparse
+import ast
+import curses
+import json
+import math
+import operator
+import os
+import random
+import shlex
+import subprocess
+import sys
+import textwrap
+import time
+import unicodedata
+import urllib.parse
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+try:  # colours from ~/.config/theme/colors.conf, shared by all my TUIs
+    import theme_tui
+except ImportError:
+    theme_tui = None
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.join(HOME, ".local/state")), "liftoff")
+STATE = os.path.join(STATE_DIR, "state.json")
+ROFI_CACHE = os.path.join(HOME, ".cache/rofi3.druncache")
+TERMINAL = ["kitty", "-e"]
+DESKTOP = set(os.environ.get("XDG_CURRENT_DESKTOP", "Hyprland").split(":"))
+SEARCH_URL = "https://duckduckgo.com/?q="
+
+BANNER = [
+    "╻  ╻┏━╸╺┳╸┏━┓┏━╸┏━╸",
+    "┃  ┃┣╸  ┃ ┃ ┃┣╸ ┣╸ ",
+    "┗━╸╹╹   ╹ ┗━┛╹  ╹  ",
+]
+ROCKET = [" ▲ ", "▐█▌", "▝▀▘"]
+FLAME = ["░▒░", "▒▓▒", " ░ ", "▒░▒"]
+NOISE = "░▒▓<>/\\|*+#%=~"
+SMOKE = "░▒▓·∙ "
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+G = lambda cp: chr(cp)  # Nerd Font glyphs (no emoji font on this machine)
+ICONS = {
+    "rocket": G(0xF135), "star": G(0xF005), "clock": G(0xF017), "search": G(0xF002),
+    "hidden": G(0xF070), "bolt": G(0xF0E7), "calc": G(0xF1EC), "globe": G(0xF0AC),
+    "app": G(0xF12E), "term": G(0xF120), "code": G(0xF121), "game": G(0xF11B),
+    "image": G(0xF03E), "brush": G(0xF1FC), "film": G(0xF008), "music": G(0xF001),
+    "cog": G(0xF013), "wrench": G(0xF0AD), "desktop": G(0xF108), "doc": G(0xF15C),
+    "cube": G(0xF1B2), "chip": G(0xF2DB), "print": G(0xF02F), "flask": G(0xF0C3),
+    "folder": G(0xF07B), "steam": G(0xF1B6), "firefox": G(0xF269), "chrome": G(0xF268),
+    "camera": G(0xF03D), "pulse": G(0xF21E), "disk": G(0xF0A0), "bt": G(0xF293),
+    "wifi": G(0xF1EB), "discord": G(0xF392), "github": G(0xF09B), "arch": G(0xF303),
+}
+
+# (substring in id/name/exec, icon, category it belongs to)  first hit wins
+APP_RULES = [
+    ("firefox", "firefox", "web"), ("chrom", "chrome", "web"), ("brave", "globe", "web"),
+    ("kitty", "term", "system"), ("alacritty", "term", "system"), ("terminal", "term", "system"),
+    ("nautilus", "folder", "system"), ("thunar", "folder", "system"), ("yazi", "folder", "system"),
+    ("steam", "steam", "games"), ("discord", "discord", "web"), ("localsend", "wifi", "web"),
+    ("freecad", "cube", "make"), ("solidcraft", "cube", "make"), ("cadcraft", "cube", "make"),
+    ("blender", "cube", "make"), ("openscad", "cube", "make"),
+    ("kicad", "chip", "make"), ("arduino", "chip", "make"), ("vesc", "chip", "make"),
+    ("slicer", "print", "make"), ("cura", "print", "make"), ("prusa", "print", "make"),
+    ("obs", "camera", "media"), ("kdenlive", "film", "media"), ("mpv", "film", "media"),
+    ("vlc", "film", "media"), ("filmcraft", "film", "media"),
+    ("gimp", "brush", "graphics"), ("krita", "brush", "graphics"), ("photocraft", "brush", "graphics"),
+    ("artcraft", "brush", "graphics"),
+    ("spotify", "music", "media"), ("rmpc", "music", "media"), ("cliamp", "music", "media"),
+    ("btop", "pulse", "system"), ("htop", "pulse", "system"), ("monitor", "pulse", "system"),
+    ("gparted", "disk", "system"), ("disk", "disk", "system"),
+    ("blue", "bt", "system"), ("nm-", "wifi", "system"), ("network", "wifi", "system"),
+    ("calc", "calc", "system"), ("pacseek", "arch", "system"),
+    ("godot", "game", "dev"), ("vim", "code", "dev"), ("code", "code", "dev"),
+    ("jshell", "code", "dev"), ("github", "github", "dev"),
+    ("openrgb", "cog", "system"),
+]
+# freedesktop category -> (our category, icon), in priority order for the icon
+CAT_RULES = [
+    ("Game", "games", "game"), ("Development", "dev", "code"), ("IDE", "dev", "code"),
+    ("TextEditor", "dev", "code"),
+    ("Engineering", "make", "cube"), ("Electronics", "make", "chip"), ("X-CNC", "make", "cube"),
+    ("3DGraphics", "make", "cube"), ("Science", "make", "flask"),
+    ("Graphics", "graphics", "image"), ("AudioVideo", "media", "film"), ("Audio", "media", "music"),
+    ("Video", "media", "film"), ("Network", "web", "globe"), ("WebBrowser", "web", "globe"),
+    ("Office", "office", "doc"), ("Education", "office", "doc"),
+    ("Settings", "system", "cog"), ("HardwareSettings", "system", "cog"), ("System", "system", "desktop"),
+    ("Monitor", "system", "pulse"), ("Utility", "system", "wrench"),
+]
+TABS = [("all", "every app"), ("recent", "what you open"), ("dev", "code"), ("make", "CAD, slicers, boards"),
+        ("graphics", "pictures"), ("media", "sound + video"), ("games", "games"), ("web", "internet"),
+        ("office", "documents"), ("system", "settings + tools"), ("hidden", "apps you hid")]
+CAT_COLOUR = {"dev": "green", "make": "yellow", "graphics": "magenta", "media": "red", "games": "tertiary",
+              "web": "blue", "office": "cyan", "system": "secondary", "": "dim"}
+
+
+# ── text helpers ────────────────────────────────────────────────────────────
+
+def cwidth(c):
+    if unicodedata.combining(c):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def swidth(s):
+    return sum(cwidth(c) for c in s)
+
+
+def fit(s, w):
+    if w <= 0:
+        return ""
+    if swidth(s) <= w:
+        return s
+    out, used = [], 0
+    for c in s:
+        cw = cwidth(c)
+        if used + cw > w - 1:
+            break
+        out.append(c)
+        used += cw
+    return "".join(out) + "…"
+
+
+def ago(t):
+    if not t:
+        return "a while ago"
+    d = (time.time() - t) / 86400
+    if d < 1 / 24:
+        return "just now"
+    if d < 1:
+        return f"{d * 24:.0f} h ago"
+    if d < 14:
+        return f"{d:.0f} days ago"
+    if d < 60:
+        return f"{d / 7:.0f} weeks ago"
+    return f"{d / 30.4:.0f} months ago"
+
+
+def tilde(p):
+    return "~" + p[len(HOME):] if p.startswith(HOME) else p
+
+
+# ── desktop files ───────────────────────────────────────────────────────────
+
+def unescape(v):
+    out, i = [], 0
+    while i < len(v):
+        c = v[i]
+        if c == "\\" and i + 1 < len(v):
+            n = v[i + 1]
+            out.append({"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}.get(n, "\\" + n))
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def parse_desktop(path):
+    """{group: {key: value}} for a .desktop file (localised keys skipped)."""
+    groups, cur = {}, None
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    cur = groups.setdefault(line[1:-1], {})
+                elif cur is not None and "=" in line:
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    if "[" not in k:
+                        cur[k] = unescape(v.strip())
+    except OSError:
+        return {}
+    return groups
+
+
+def split_list(v):
+    return [x for x in (v or "").split(";") if x]
+
+
+def on_path(cmd):
+    if os.path.isabs(cmd):
+        return os.access(cmd, os.X_OK)
+    return any(os.access(os.path.join(d, cmd), os.X_OK)
+               for d in os.environ.get("PATH", "").split(":") if d)
+
+
+def exec_argv(exec_line, name="", icon="", path=""):
+    """Turn a desktop Exec= line into argv, dropping %f/%u-style field codes."""
+    try:
+        toks = shlex.split(exec_line)
+    except ValueError:
+        toks = exec_line.split()
+    argv = []
+    for t in toks:
+        if t in ("%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%v", "%m"):
+            continue
+        if t == "%i":
+            if icon:
+                argv += ["--icon", icon]
+            continue
+        out, i = [], 0
+        while i < len(t):
+            if t[i] == "%" and i + 1 < len(t):
+                code = t[i + 1]
+                out.append({"%": "%", "c": name, "k": path}.get(code, ""))
+                i += 2
+            else:
+                out.append(t[i])
+                i += 1
+        argv.append("".join(out))
+    return argv
+
+
+class App:
+    __slots__ = ("id", "name", "generic", "comment", "keywords", "cats", "exec", "terminal", "path",
+                 "cwd", "icon", "actions", "category", "glyph", "tabs", "hay", "parent")
+
+    def __init__(self):
+        self.actions = []
+        self.parent = None
+        self.tabs = set()
+
+    @property
+    def argv(self):
+        a = exec_argv(self.exec, self.name, self.icon, self.path)
+        return TERMINAL + a if self.terminal and a else a
+
+    @property
+    def title(self):
+        return f"{self.parent.name} › {self.name}" if self.parent else self.name
+
+
+def classify(app):
+    low = f"{app.id} {app.name} {app.exec}".lower()
+    cat = glyph = None
+    for sub, g, c in APP_RULES:
+        if sub in low:
+            glyph, cat = g, c
+            break
+    tabs = {cat} if cat else set()
+    for fd, c, g in CAT_RULES:
+        if fd in app.cats:
+            tabs.add(c)
+            if cat is None:
+                cat, glyph = c, g
+    if app.terminal and glyph is None:
+        glyph = "term"
+    app.category = cat or ""
+    app.glyph = ICONS[glyph or "app"]
+    app.tabs = tabs
+
+
+def data_dirs():
+    home = os.environ.get("XDG_DATA_HOME", os.path.join(HOME, ".local/share"))
+    rest = os.environ.get("XDG_DATA_DIRS", "/usr/local/share:/usr/share").split(":")
+    dirs = [home] + rest + [os.path.join(home, "flatpak/exports/share"), "/var/lib/flatpak/exports/share"]
+    seen, out = set(), []
+    for d in dirs:
+        d = os.path.join(d, "applications")
+        if d not in seen and os.path.isdir(d):
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def gather():
+    apps, taken = [], set()
+    for base in data_dirs():
+        for root, _, files in os.walk(base):
+            for fn in sorted(files):
+                if not fn.endswith(".desktop"):
+                    continue
+                path = os.path.join(root, fn)
+                did = os.path.relpath(path, base).replace("/", "-")
+                if did in taken:  # the first data dir wins (yours overrides the system's)
+                    continue
+                taken.add(did)
+                g = parse_desktop(path)
+                e = g.get("Desktop Entry", {})
+                if e.get("Type") != "Application" or not e.get("Name") or not e.get("Exec"):
+                    continue
+                if e.get("NoDisplay") == "true" or e.get("Hidden") == "true":
+                    continue
+                only, never = set(split_list(e.get("OnlyShowIn"))), set(split_list(e.get("NotShowIn")))
+                if (only and not only & DESKTOP) or never & DESKTOP:
+                    continue
+                if e.get("TryExec") and not on_path(e["TryExec"]):
+                    continue
+                a = App()
+                a.id, a.path = did, path
+                a.name = e["Name"]
+                a.generic = e.get("GenericName", "")
+                a.comment = e.get("Comment", "")
+                a.keywords = split_list(e.get("Keywords"))
+                a.cats = split_list(e.get("Categories"))
+                a.exec = e["Exec"]
+                a.terminal = e.get("Terminal") == "true"
+                a.cwd = e.get("Path", "")
+                a.icon = e.get("Icon", "")
+                classify(a)
+                for act in split_list(e.get("Actions")):
+                    ae = g.get(f"Desktop Action {act}", {})
+                    if not ae.get("Name") or not ae.get("Exec"):
+                        continue
+                    s = App()
+                    s.id, s.path, s.parent = f"{did}:{act}", path, a
+                    s.name, s.exec = ae["Name"], ae["Exec"]
+                    s.generic = s.comment = s.icon = ""
+                    s.keywords, s.cats = [], a.cats
+                    s.terminal, s.cwd = a.terminal, a.cwd
+                    s.category, s.glyph, s.tabs = a.category, a.glyph, a.tabs
+                    a.actions.append(s)
+                cmd = os.path.basename(a.argv[0]) if a.argv else ""
+                a.hay = [(f, w) for f, w in ((a.generic, 0.6), (" ".join(a.keywords), 0.5), (cmd, 0.5),
+                                             (" ".join(a.cats), 0.3), (a.comment, 0.25)) if f]
+                apps.append(a)
+    apps.sort(key=lambda a: a.name.lower())
+    return apps
+
+
+# ── memory ──────────────────────────────────────────────────────────────────
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            s = json.load(f)
+    except (OSError, ValueError):
+        s = {}
+    s.setdefault("launches", {})
+    s.setdefault("pinned", [])
+    s.setdefault("hidden", [])
+    if not s.get("seeded"):  # carry over what rofi already learnt
+        try:
+            with open(ROFI_CACHE) as f:
+                for line in f:
+                    n, _, did = line.strip().partition(" ")
+                    if n.isdigit() and did:
+                        rec = s["launches"].setdefault(did, {"n": 0, "t": 0})
+                        rec["n"] += int(n)
+        except OSError:
+            pass
+        s["seeded"] = True
+    return s
+
+
+def save_state(s):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(s, f, indent=1)
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
+
+
+def frecency(rec):
+    """Launch count, weighted by how recently: last hour counts 4x, a month ago 0.5x."""
+    if not rec:
+        return 0.0
+    d = (time.time() - rec.get("t", 0)) / 86400 if rec.get("t") else 60
+    w = 4 if d < 1 / 24 else 2 if d < 1 else 1.5 if d < 7 else 1 if d < 30 else 0.5
+    return rec.get("n", 0) * w
+
+
+# ── searching ───────────────────────────────────────────────────────────────
+
+def match(word, text, loose=True):
+    """(score, positions) of one query word in text, or (0, None)."""
+    t = text.lower()
+    i = t.find(word)
+    if i == 0:
+        return 100 + (20 if len(word) == len(t) else 0), range(i, i + len(word))
+    if i > 0:
+        start = not t[i - 1].isalnum()
+        return (80 if start else 55), range(i, i + len(word))
+    if not loose or len(word) < 2:
+        return 0, None
+    pos, j = [], 0
+    for c in word:  # loose: the letters in order, like "frcd" for FreeCAD
+        j = t.find(c, j)
+        if j < 0:
+            return 0, None
+        pos.append(j)
+        j += 1
+    gaps = pos[-1] - pos[0] - len(word) + 1
+    if gaps > 3 * len(word):
+        return 0, None
+    starts = sum(1 for p in pos if p == 0 or not t[p - 1].isalnum())
+    return max(5, 40 + 6 * starts - 2 * gaps), pos
+
+
+def score(app, words):
+    total, hits = 0, set()
+    for w in words:
+        s, p = match(w, app.name)
+        if s:
+            hits.update(p)
+            total += s
+            continue
+        best = 0
+        for text, weight in app.hay:
+            s, _ = match(w, text, loose=False)
+            best = max(best, s * weight)
+        if not best:
+            return 0, ()
+        total += best
+    return total, hits
+
+
+CALC_OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+            ast.FloorDiv: operator.floordiv, ast.Mod: operator.mod, ast.Pow: operator.pow,
+            ast.USub: operator.neg, ast.UAdd: operator.pos}
+CALC_NAMES = {k: v for k, v in vars(math).items() if not k.startswith("_")}
+CALC_NAMES.update(abs=abs, round=round, min=min, max=max)
+
+
+def calc(expr):
+    expr = expr.replace("^", "**").replace("×", "*").replace("÷", "/").replace(",", "")
+
+    def ev(n):
+        if isinstance(n, ast.Expression):
+            return ev(n.body)
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)):
+            return n.value
+        if isinstance(n, ast.BinOp) and type(n.op) in CALC_OPS:
+            l, r = ev(n.left), ev(n.right)
+            if isinstance(n.op, ast.Pow) and abs(r) > 1000:
+                raise ValueError("too big")
+            return CALC_OPS[type(n.op)](l, r)
+        if isinstance(n, ast.UnaryOp) and type(n.op) in CALC_OPS:
+            return CALC_OPS[type(n.op)](ev(n.operand))
+        if isinstance(n, ast.Name) and n.id in CALC_NAMES and not callable(CALC_NAMES[n.id]):
+            return CALC_NAMES[n.id]
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and callable(CALC_NAMES.get(n.func.id)):
+            return CALC_NAMES[n.func.id](*[ev(a) for a in n.args])
+        raise ValueError("not maths")
+
+    v = ev(ast.parse(expr.strip(), mode="eval"))
+    if isinstance(v, float):
+        if v.is_integer() and abs(v) < 1e15:
+            return str(int(v))
+        return f"{v:.10g}"
+    return str(v)
+
+
+# ── launching ───────────────────────────────────────────────────────────────
+
+def clean_env():
+    env = dict(os.environ)
+    for k in list(env):  # don't let apps think they live inside this kitty window
+        if k.startswith("KITTY_") or k in ("WINDOWID", "TERMINFO", "SHLVL"):
+            env.pop(k)
+    return env
+
+
+def spawn(argv, cwd=None):
+    subprocess.Popen(argv, cwd=cwd or HOME, env=clean_env(), stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def copy(text):
+    try:
+        subprocess.run(["wl-copy", text], timeout=3, check=True)
+        return True
+    except Exception:
+        return False
+
+
+# ── the window ──────────────────────────────────────────────────────────────
+
+# ── effects ─────────────────────────────────────────────────────────────────
+
+BIG_ROCKET = [
+    "    ▄    ",
+    "   ▟█▙   ",
+    "   ███   ",
+    "   █◉█   ",
+    "   ███   ",
+    "  ▟███▙  ",
+    " ▟█▀▀▀█▙ ",
+    " ▀▘ ▀ ▝▀ ",
+]
+ASTRO = [
+    "  ╭───╮  ",
+    "  │• •│  ",
+    "  ╰─┬─╯  ",
+    " ╶──┼──╴ ",
+    "    │    ",
+    "   ╱ ╲   ",
+]
+BIGNUM = {
+    "0": ["┏━┓", "┃ ┃", "┗━┛"], "1": ["╺┓ ", " ┃ ", "╺┻╸"], "2": ["┏━┓", "┏━┛", "┗━╸"],
+    "3": ["┏━┓", " ━┫", "┗━┛"], "4": ["╻ ╻", "┗━┫", "  ╹"], "5": ["┏━╸", "┗━┓", "┗━┛"],
+    "6": ["┏━┓", "┣━┓", "┗━┛"], "7": ["┏━┓", "  ┃", "  ╹"], "8": ["┏━┓", "┣━┫", "┗━┛"],
+    "9": ["┏━┓", "┗━┫", "┗━┛"], ".": [" ", " ", "╹"], "-": ["   ", "╺━╸", "   "],
+    "e": ["┏━╸", "┣╸ ", "┗━╸"], "+": ["   ", "╺╋╸", "   "],
+}
+STREAK = ["─", "╲", "│", "╱"]
+SEARCH_Y = 1   # search line row
+LIST_Y = 6     # first list row
+
+
+def cut(s, w):
+    """s trimmed to w cells, no ellipsis (for clipping)."""
+    out, used = [], 0
+    for c in s:
+        cw = cwidth(c)
+        if used + cw > w:
+            break
+        out.append(c)
+        used += cw
+    return "".join(out)
+
+
+def ease_out(k):
+    k = max(0.0, min(1.0, k))
+    return 1 - (1 - k) ** 3
+
+
+class Launcher:
+    def __init__(self, scr, plain, stay):
+        self.scr, self.plain, self.stay = scr, plain, stay
+        self.query = ""
+        self.tab = 0
+        self.sel = self.top = 0
+        self.actions_of = None   # app whose actions are listed instead of the apps
+        self.msg = None
+        self.last_sel, self.sel_t = None, time.time()
+        self.t0 = self.now = self.last_frame = time.time()
+        self.dt = 0.0
+        self.reveal = [[self.t0 + random.uniform(0.12, 0.45) for _ in l] for l in BANNER]
+        # effect state
+        self.parts = []          # [x, y, vx, vy, born, life, kind, colour]
+        self.stars = []          # [x, y, speed]
+        self.shoot = None        # shooting star [x, y]
+        self.next_shoot = self.t0 + random.uniform(1.5, 4)
+        self.glitch_until = 0.0
+        self.appear = {}         # app id -> time its row starts sliding in
+        self.appear_until = 0.0
+        self.prev_ids = None
+        self.sel_key, self.sweep_t = None, 0.0
+        self.tab_x = None
+        self.tab_w = 0.0
+        self.tab_moving = False
+        self.calc_last, self.calc_t = None, 0.0
+        self.clip = None
+        self.warp = [(random.uniform(0, 2 * math.pi), random.uniform(0, 4), random.uniform(18, 55))
+                     for _ in range(110)]
+        curses.curs_set(0)
+        curses.start_color()
+        curses.use_default_colors()
+        self.C = {}
+        for i, (n, c) in enumerate([("red", curses.COLOR_RED), ("green", curses.COLOR_GREEN),
+                                     ("yellow", curses.COLOR_YELLOW), ("blue", curses.COLOR_BLUE),
+                                     ("magenta", curses.COLOR_MAGENTA), ("cyan", curses.COLOR_CYAN),
+                                     ("white", curses.COLOR_WHITE)], 1):
+            curses.init_pair(i, c, -1)
+            self.C[n] = curses.color_pair(i)
+        if curses.COLORS >= 16:
+            curses.init_pair(8, 8, -1)
+            self.C["dim"] = curses.color_pair(8)
+        else:
+            self.C["dim"] = self.C["white"] | curses.A_DIM
+        self.C.update(primary=self.C["blue"], secondary=self.C["cyan"], tertiary=self.C["magenta"],
+                      error=self.C["red"], fg=0, variant=self.C["white"])
+        self.T = None
+        if theme_tui:
+            try:
+                self.T = theme_tui.Theme()
+                self.C.update(self.T.setup())
+            except curses.error:
+                self.T = None
+        scr.keypad(True)
+        curses.raw()
+        self.state = load_state()
+        self.apps = gather()
+        by_id = {a.id: a for a in self.apps}
+        self.state["pinned"] = [p for p in self.state["pinned"] if p in by_id]
+        self.details = bool(self.state.get("details", False))
+        if not self.stay:
+            sys.stdout.write("\033[?1004h")  # ask kitty to tell us when we lose focus
+            sys.stdout.flush()
+
+    # ── drawing helpers ────────────────────────────────────────────────────
+    def hl(self, attr, on=True):
+        if not on:
+            return attr
+        return self.T.hi(attr) if self.T else attr | curses.A_REVERSE
+
+    def chip(self):
+        return self.C.get("chip", self.C["cyan"] | curses.A_REVERSE | curses.A_BOLD)
+
+    def col(self, role):
+        return self.C.get(role, self.C["dim"])
+
+    def put(self, y, x, s, attr=0):
+        H, W = self.scr.getmaxyx()
+        right = W if self.clip is None else min(W, self.clip)
+        if 0 <= y < H and 0 <= x < right and s:
+            s = fit(s, right - x) if self.clip is None else cut(s, right - x)
+            try:
+                self.scr.addstr(y, x, s, attr)
+            except curses.error:
+                pass
+
+    def say(self, text, col="secondary"):
+        self.msg = (text, col, time.time())
+
+    def clock(self):
+        now = time.time()
+        self.dt = min(0.05, now - self.last_frame)
+        self.last_frame = self.now = now
+
+    # ── particles ──────────────────────────────────────────────────────────
+    def emit(self, x, y, n, kind, vx=(-20, 20), vy=(-10, -2), life=(0.2, 0.4)):
+        if self.plain:
+            return
+        cols = ("primary", "secondary", "tertiary")
+        for _ in range(n):
+            self.parts.append([x, y, random.uniform(*vx), random.uniform(*vy), self.now,
+                               random.uniform(*life), kind, random.choice(cols)])
+        del self.parts[:-500]
+
+    def tick_parts(self, H, W, ground=None):
+        dt, keep = self.dt, []
+        for p in self.parts:
+            if self.now - p[4] > p[5]:
+                continue
+            p[0] += p[2] * dt
+            p[1] += p[3] * dt
+            kind = p[6]
+            if kind == "spark":
+                p[3] += 38 * dt
+            elif kind == "fire":
+                p[2] *= 1 - 1.5 * dt
+                if ground is not None and p[1] >= ground:
+                    # hits the pad and billows out sideways as smoke
+                    side = 1 if (p[2] > 0 or (p[2] == 0 and random.random() < 0.5)) else -1
+                    p[1] = ground
+                    p[2] = side * random.uniform(15, 55)
+                    p[3] = -random.uniform(0, 4)
+                    p[5] += random.uniform(0.15, 0.4)
+                    p[6] = "smoke"
+            elif kind == "smoke":
+                p[2] *= 1 - 2.2 * dt
+                p[3] *= 1 - 1.5 * dt
+            elif kind == "puff":
+                p[3] -= 3 * dt
+            if -3 < p[0] < W + 3 and -3 < p[1] < H + 3:
+                keep.append(p)
+        self.parts = keep
+
+    def draw_parts(self, dx=0):
+        for x, y, _, _, born, life, kind, colour in self.parts:
+            f = (self.now - born) / life
+            if kind == "fire":
+                ch = "█▓▒░·"[min(4, int(f * 5))]
+                role = "yellow" if f < 0.18 else "error" if f < 0.45 else "tertiary" if f < 0.7 else "dim"
+                a = self.col(role) | (curses.A_BOLD if f < 0.45 else 0)
+            elif kind == "smoke":
+                ch = "▓▒░░·"[min(4, int(f * 5))]
+                a = self.col("variant" if f < 0.35 else "dim")
+            elif kind == "spark":
+                ch = "✦*+·"[min(3, int(f * 4))]
+                a = self.col(colour) | curses.A_BOLD
+            else:
+                ch = "░·"[min(1, int(f * 2))]
+                a = self.col("dim")
+            self.put(int(round(y)), int(round(x)) + dx, ch, a)
+
+    # ── backdrop ───────────────────────────────────────────────────────────
+    def draw_warp(self, H, W):
+        """Intro: stars stretch past at warp speed, then the UI settles in."""
+        t = self.now - self.t0
+        if self.plain or t > 0.6:
+            return
+        cx, cy = W / 2, H / 2 + 2
+        fade = 1.0 if t < 0.42 else max(0.0, 1 - (t - 0.42) / 0.18)
+        ln = 1 + int(t * 16)
+        for a, r0, v in self.warp:
+            if random.random() > fade:
+                continue
+            r = r0 + v * t * (0.35 + t * 3.2)
+            dx, dy = math.cos(a), math.sin(a) * 0.5
+            deg = math.degrees(a) % 180
+            ch = STREAK[int(((deg + 22.5) % 180) // 45)]
+            for i in range(ln):
+                rr = r - i * 0.8
+                if rr < 0.5:
+                    break
+                role = ("fg" if rr > 14 else "primary") if i == 0 else \
+                    "primary" if i < 2 else "secondary" if i < 4 else "dim"
+                self.put(int(cy + dy * rr), int(cx + dx * rr), "•" if i == 0 and rr > 20 else ch,
+                         self.col(role) | (curses.A_BOLD if i == 0 else 0))
+
+    def big_rocket(self, y, x):
+        for r, line in enumerate(BIG_ROCKET):
+            for c, ch in enumerate(line):
+                if ch == " ":
+                    continue
+                role = "secondary" if ch == "◉" else "primary" if r == 0 or r >= 5 else "fg"
+                self.put(int(math.floor(y)) + r, x + c, ch, self.col(role) | curses.A_BOLD)
+
+    # ── what's on screen ───────────────────────────────────────────────────
+    def mode(self):
+        q = self.query
+        if q.startswith("="):
+            return "calc"
+        if q.startswith(">"):
+            return "run"
+        if q.startswith("?"):
+            return "web"
+        return "apps"
+
+    def visible(self):
+        """[(app, matched name positions)] for the current tab + query."""
+        if self.actions_of:
+            return [(a, ()) for a in self.actions_of.actions]
+        if self.mode() != "apps":
+            return []
+        tab = TABS[self.tab][0]
+        hidden, pinned = set(self.state["hidden"]), self.state["pinned"]
+        L = self.state["launches"]
+        words = self.query.lower().split()
+        out = []
+        for a in self.apps:
+            if (a.id in hidden) != (tab == "hidden"):
+                continue
+            if tab == "recent" and a.id not in L:
+                continue
+            if tab not in ("all", "recent", "hidden") and tab not in a.tabs:
+                continue
+            f = frecency(L.get(a.id))
+            if words:
+                s, pos = score(a, words)
+                if s:
+                    out.append((-(s + min(30, 6 * math.log1p(f))), a.name.lower(), a, pos))
+            else:
+                pin = pinned.index(a.id) if a.id in pinned else None
+                key = (0, pin) if pin is not None else (1, -f)
+                out.append((key, a.name.lower(), a, ()))
+        out.sort(key=lambda r: (r[0], r[1]))
+        return [(a, p) for _, _, a, p in out]
+
+    def busy(self):
+        """True while something is moving fast enough to need a high frame rate."""
+        n = self.now
+        return bool(n - self.t0 < 0.8 or self.parts or n - self.sweep_t < 0.15 or self.shoot
+                    or n - self.calc_t < 0.6 or self.tab_moving or n < self.appear_until
+                    or n < self.glitch_until)
+
+    def draw(self, refresh=True, tick=True):
+        if tick:
+            self.clock()
+        if self.T and self.T.maybe_reload():
+            self.scr.clear()
+        H, W = self.scr.getmaxyx()
+        self.scr.erase()
+        if W < 40 or H < 10:
+            self.put(0, 0, "liftoff needs 40×10", self.C["yellow"])
+            self.scr.refresh()
+            return []
+        self.draw_warp(H, W)
+        if tick:
+            self.tick_parts(H, W)
+        self.draw_parts()  # under the text, so sparks never hide what you type
+
+        # search line
+        y = SEARCH_Y
+        on = self.plain or int(self.now * 2.2) % 2
+        m = self.mode()
+        lead = {"apps": "❯", "calc": ICONS["calc"], "run": ICONS["bolt"], "web": ICONS["search"]}[m]
+        self.put(y, 2, lead, self.C["primary"] | curses.A_BOLD)
+        if self.actions_of:
+            label = f"{self.actions_of.name} ›"
+            self.put(y, 4, label, self.C["secondary"] | curses.A_BOLD)
+            self.put(y, 5 + swidth(label), "pick one · ← back", self.C["dim"])
+        elif self.query:
+            self.put(y, 4, self.query, self.C["fg"] | curses.A_BOLD)
+            self.put(y, 4 + swidth(self.query), "▏", self.col("primary" if on else "dim") | curses.A_BOLD)
+        else:
+            self.put(y, 4, "▏", self.col("primary" if on else "dim") | curses.A_BOLD)
+            self.put(y, 5, "search apps…", self.C["dim"])
+        vis = self.visible()
+        if m == "apps":
+            cnt = f"{len(vis)}"
+            self.put(y, W - len(cnt) - 2, cnt, self.C["dim"])
+
+        # tabs, with an underline that glides to the current one
+        y = SEARCH_Y + 2
+        x = 2
+        tx = tw = None
+        for i, (t, _) in enumerate(TABS):
+            if t == "hidden" and not self.state["hidden"] and self.tab != i:
+                continue
+            label = f" {t} "
+            if x + swidth(label) >= W:
+                break
+            self.put(y, x, label, (self.C["fg"] | curses.A_BOLD) if i == self.tab else self.C["dim"])
+            if i == self.tab:
+                tx, tw = x, swidth(label)
+            x += swidth(label)
+        self.put(y + 1, 0, "─" * W, self.C["dim"])
+        if tx is not None:
+            if self.tab_x is None or self.plain:
+                self.tab_x, self.tab_w = float(tx), float(tw)
+            else:
+                f = 1 - math.exp(-self.dt * 20)
+                self.tab_x += (tx - self.tab_x) * f
+                self.tab_w += (tw - self.tab_w) * f
+            self.tab_moving = abs(self.tab_x - tx) > 0.3 or abs(self.tab_w - tw) > 0.3
+            self.put(y + 1, int(round(self.tab_x)), "━" * max(1, int(round(self.tab_w))),
+                     self.C["primary"] | curses.A_BOLD)
+
+        top, rows = LIST_Y, H - LIST_Y - 2
+        if m == "calc":
+            self.draw_calc(top, W)
+        elif m in ("run", "web"):
+            self.draw_command(top, W, m)
+        else:
+            self.draw_list(vis, top, rows, W)
+
+        # footer: one quiet line
+        if self.msg and time.time() - self.msg[2] < 3:
+            age = time.time() - self.msg[2]
+            text = self.msg[0]
+            shown = text if self.plain else text[:int(age * 160) + 1]
+            self.put(H - 1, 2, shown, self.C.get(self.msg[1], self.C["secondary"]) | curses.A_BOLD)
+        else:
+            keys = [("⏎", "open"), ("→", "actions"), ("⇥", "tabs"),
+                    ("^d", "hide details" if self.details else "details"), ("^p", "pin"), ("^x", "hide")]
+            x = 2
+            for k, label in keys:
+                need = swidth(k) + swidth(label) + 4
+                if x + need >= W:
+                    break
+                self.put(H - 1, x, k, self.C["primary"])
+                self.put(H - 1, x + swidth(k) + 1, label, self.C["dim"])
+                x += need
+        if refresh:
+            self.scr.refresh()
+        return vis
+
+    def list_width(self, W):
+        return max(34, min(56, W * 52 // 100)) if self.details and W >= 66 else W - 1
+
+    def note_rows(self, vis, rows):
+        """Rows new to the list slide + decrypt in, one after another."""
+        ids = tuple(a.id for a, _ in vis)
+        if ids == self.prev_ids:
+            return
+        first = self.prev_ids is None
+        prev = set(self.prev_ids or ())
+        base = self.t0 + 0.16 if first else self.now
+        k = 0
+        for i, did in enumerate(ids):
+            if did in prev:
+                continue
+            if i < self.top + rows:
+                self.appear[did] = base + min(0.32, 0.022 * k)
+                k += 1
+            else:
+                self.appear[did] = 0
+        self.appear_until = base + min(0.32, 0.022 * k) + 0.25
+        self.prev_ids = ids
+
+    def draw_row(self, y, a, pos, idx, on, lw, pinned):
+        age = self.now - self.appear.get(a.id, 0)
+        if age < 0 and not self.plain:
+            return
+        slide = 0 if self.plain else int((1 - ease_out(age / 0.16)) * 10)
+        if on:
+            self.put(y, 1, " " * (lw - 1), self.hl(0))
+            self.put(y, 1, "▌", self.hl(self.C["primary"] | curses.A_BOLD, on))
+        role = CAT_COLOUR.get(a.category, "dim")
+        colour = self.C[role] if role in self.C else self.C["dim"]
+        self.put(y, 4 + slide, a.glyph, self.hl(colour | curses.A_BOLD, on))
+        nx = 8 + slide
+        tag = ICONS["star"] if a.id in pinned else (f"{len(a.actions)} ›" if a.actions and not self.actions_of else "")
+        room = lw - nx - 5
+        name = fit(a.name, room)
+        for j, ch in enumerate(name):
+            if not self.plain and age < 0.03 + j * 0.009:
+                if ch != " ":
+                    self.put(y, nx + swidth(name[:j]), random.choice(NOISE), self.hl(self.C["dim"], on))
+                continue
+            at = self.C["primary"] | curses.A_BOLD | curses.A_UNDERLINE if j in pos else \
+                (self.C["fg"] | curses.A_BOLD)
+            self.put(y, nx + swidth(name[:j]), ch, self.hl(at, on))
+        # a few dim words saying what it is, when the details pane is off
+        if lw == self.scr.getmaxyx()[1] - 1:
+            what = a.generic if a.generic and a.generic.lower() not in a.name.lower() else ""
+            gx = max(nx + swidth(name) + 3, 8 + self.name_col)
+            if what and slide == 0 and gx + 6 < lw - 6:
+                self.put(y, gx, fit(what, lw - 6 - gx), self.hl(self.C["dim"], on))
+        if slide == 0 and tag:
+            self.put(y, lw - 1 - swidth(tag), tag,
+                     self.hl(self.C["yellow"] if a.id in pinned else self.C["dim"], on))
+
+    def draw_list(self, vis, top, rows, W):
+        lw = self.list_width(W)
+        self.sel = max(0, min(self.sel, len(vis) - 1)) if vis else 0
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + rows:
+            self.top = self.sel - rows + 1
+        self.top = max(0, min(self.top, max(0, len(vis) - rows)))
+        self.note_rows(vis, rows)
+        # descriptions line up in one column after the longest name on screen
+        self.name_col = min(30, max([swidth(a.name) for a, _ in vis[self.top:self.top + rows]] or [0]) + 3)
+        pinned = set(self.state["pinned"])
+        key = (vis[self.sel][0].id, bool(self.actions_of)) if vis else None
+        if key != self.sel_key:
+            self.sel_key, self.sweep_t = key, self.now
+        sweep = 1.0 if self.plain else ease_out((self.now - self.sweep_t) / 0.11)
+        for i, (a, pos) in enumerate(vis[self.top:self.top + rows]):
+            idx = self.top + i
+            on = idx == self.sel
+            self.draw_row(top + i, a, pos, idx, False, lw, pinned)
+            if on:  # the highlight bar wipes in from the left
+                edge = 1 + int((lw - 1) * sweep)
+                self.clip = edge
+                self.draw_row(top + i, a, pos, idx, True, lw, pinned)
+                self.clip = None
+                if sweep < 1:
+                    self.put(top + i, edge, "▌", self.C["primary"] | curses.A_BOLD)
+        if not vis:
+            self.draw_lost(top, W)
+        if lw < W - 1:
+            for y in range(top, top + rows):
+                self.put(y, lw + 1, "│", self.C["dim"])
+            if vis:
+                self.draw_detail(vis[self.sel][0], top, lw + 3, W - lw - 4, rows)
+
+    def draw_lost(self, top, W):
+        """Empty list: an astronaut drifting about."""
+        ox = 0 if self.plain else int(round(math.sin(self.now * 0.7) * 3))
+        oy = 0 if self.plain else int(round(math.sin(self.now * 1.9) * 0.9))
+        x0, y0 = 6 + ox, top + 1 + oy
+        for r, line in enumerate(ASTRO):
+            for c, ch in enumerate(line):
+                if ch != " ":
+                    role = "secondary" if ch == "•" else "fg" if r < 3 else "variant"
+                    self.put(y0 + r, x0 + c, ch, self.col(role) | (curses.A_BOLD if r < 3 else 0))
+        if not self.plain:  # tether
+            for i in range(4):
+                self.put(y0 + 3 + (i % 2), x0 - 1 - i, "∿" if i % 2 else "~", self.C["dim"])
+        q = self.query.strip()
+        tx = 23
+        self.clip = self.list_width(W)  # stay left of the divider
+        self.put(top + 2, tx, "lost in space", self.C["primary"] | curses.A_BOLD)
+        self.put(top + 3, tx, "no app matches" + (f" “{q}”" if q else " in this tab"), self.C["dim"])
+        if q:
+            self.put(top + 5, tx, "⏎ runs it as a command", self.C["dim"])
+        elif TABS[self.tab][0] == "recent":
+            self.put(top + 5, tx, "apps you open land here", self.C["dim"])
+        self.clip = None
+
+    def draw_detail(self, a, top, x, w, rows):
+        """^d pane: just what it is, a line or two about it, and how often you open it."""
+        if a is not self.last_sel:
+            self.last_sel, self.sel_t = a, self.now
+        age = self.now - self.sel_t
+        y = top
+        role = CAT_COLOUR.get(a.category, "dim")
+        colour = self.C[role] if role in self.C else self.C["dim"]
+        title = a.title
+        if not self.plain and age < 0.15:  # title decrypts
+            k = int(len(title) * age / 0.15)
+            title = title[:k] + "".join(random.choice(NOISE) if c != " " else " " for c in title[k:])
+        self.put(y, x, fit(title, w), self.C["fg"] | curses.A_BOLD)
+        y += 1
+        sub = " · ".join(s for s in (a.generic, a.category) if s)
+        if sub:
+            self.put(y, x, fit(sub, w), colour)
+        y += 2
+        text = a.comment or (a.parent.comment if a.parent else "")
+        if text:  # types itself out when the selection changes
+            shown = text if self.plain else text[:int(age * 320) + 1]
+            lines = textwrap.wrap(shown, max(10, w))
+            if len(lines) > 2:
+                lines = lines[:2]
+                lines[1] = fit(lines[1] + " …", w)
+            for line in lines:
+                self.put(y, x, line, self.C["variant"])
+                y += 1
+            y += 1
+        rec = self.state["launches"].get(a.id)
+        if rec and rec.get("n") and (self.plain or age > 0.15):
+            when = f" · last {ago(rec['t'])}" if rec.get("t") else ""
+            self.put(y, x, fit(f"opened {rec['n']}×{when}", w), self.C["dim"])
+            y += 1
+        if a.actions and y + 2 < top + rows and (self.plain or age > 0.25):
+            y += 1
+            self.put(y, x, "→ " + fit(", ".join(s.name for s in a.actions), w - 2), self.C["dim"])
+
+    def draw_calc(self, top, W):
+        expr = self.query[1:].strip()
+        if not expr:
+            self.put(top + 1, 4, "type a sum, e.g. =2*pi*35  ·  =sqrt(2)  ·  =12*4.2", self.C["dim"])
+            return
+        try:
+            val = calc(expr)
+        except ZeroDivisionError:
+            self.put(top + 1, 4, "(╯°□°)╯︵ ┻━┻   divided by zero", self.C["error"])
+            return
+        except Exception:
+            self.put(top + 1, 4, "…still typing (not a sum yet)", self.C["dim"])
+            return
+        if val != self.calc_last:
+            self.calc_last, self.calc_t = val, self.now
+        self.put(top + 1, 4, expr, self.C["dim"])
+        # digits roll like an odometer, then settle left to right
+        shown = []
+        for i, ch in enumerate(val):
+            rolling = not self.plain and ch.isdigit() and self.now < self.calc_t + 0.08 + 0.035 * i
+            shown.append((random.choice("0123456789") if rolling else ch, rolling))
+        big_w = sum(len(BIGNUM.get(c, ["  "])[0]) + 1 for c, _ in shown) + 4
+        if all(c in BIGNUM for c, _ in shown) and big_w < W - 6:
+            self.put(top + 4, 4, "═", self.C["dim"])
+            x = 7
+            for i, (c, rolling) in enumerate(shown):
+                g = BIGNUM[c]
+                role = "dim" if rolling else ("primary", "secondary", "tertiary")[min(2, i * 3 // max(1, len(shown)))]
+                for r in range(3):
+                    self.put(top + 3 + r, x, g[r], self.col(role) | curses.A_BOLD)
+                x += len(g[0]) + 1
+            self.put(top + 7, 4, "⏎ copies the answer", self.C["dim"])
+        else:
+            self.put(top + 3, 4, "= " + "".join(c for c, _ in shown), self.C["primary"] | curses.A_BOLD)
+            self.put(top + 5, 4, "⏎ copies the answer", self.C["dim"])
+
+    def draw_command(self, top, W, m):
+        q = self.query[1:].strip()
+        if m == "run":
+            self.put(top + 1, 4, "run a command, e.g. >firefox --private-window", self.C["dim"])
+            if q:
+                self.put(top + 3, 4, ICONS["bolt"] + "  " + q, self.C["primary"] | curses.A_BOLD)
+                self.put(top + 5, 4, "⏎ runs it in the background (output is thrown away)", self.C["dim"])
+        else:
+            self.put(top + 1, 4, "search the web in your browser", self.C["dim"])
+            if q:
+                self.put(top + 3, 4, ICONS["globe"] + "  " + q, self.C["primary"] | curses.A_BOLD)
+                self.put(top + 5, 4, "⏎ opens " + SEARCH_URL.split("/")[2], self.C["dim"])
+
+    # ── big moments ────────────────────────────────────────────────────────
+    def liftoff(self, label):
+        """Ignition, shake, and the rocket clears the screen. Any key skips it.
+        The app was already started before this runs, so it costs no time."""
+        if self.plain:
+            return
+        self.scr.timeout(12)
+        t0 = time.time()
+        dissolve, ignite, dur = 0.12, 0.2, 0.95
+        H, W = self.scr.getmaxyx()
+        stars = [[random.uniform(0, W), random.uniform(0, H), random.uniform(3, 12)]
+                 for _ in range(max(25, W * H // 55))]
+        self.parts = []
+        rh = len(BIG_ROCKET)
+        rx = W // 2 - len(BIG_ROCKET[0]) // 2
+        ground = H - 2
+        text = "▸  " + " ".join(label.upper())
+        while True:
+            self.clock()
+            t = self.now - t0
+            if t > dur:
+                break
+            H, W = self.scr.getmaxyx()
+            if t < dissolve:  # the menu breaks up into noise
+                self.draw(refresh=False, tick=False)
+                k = t / dissolve
+                for _ in range(int(W * H * 0.55 * k)):
+                    self.put(random.randrange(H), random.randrange(W), random.choice(NOISE),
+                             self.col(random.choice(("primary", "secondary", "dim", "dim"))))
+                self.scr.refresh()
+                if self.scr.getch() != -1:
+                    break
+                continue
+            u = t - dissolve
+            self.scr.erase()
+            climb = max(0.0, u - ignite)
+            warp = 1 + climb * 55
+            streak = min(5, int(climb * 14))
+            for s in stars:  # the stars fall away faster and faster
+                s[1] += s[2] * self.dt * warp * 0.3
+                if s[1] >= H:
+                    s[1] -= H
+                    s[0] = random.uniform(0, W)
+                for i in range(streak + 1):
+                    ch = ("•" if s[2] > 9 else "·") if streak == 0 else ("│" if i else "╵")
+                    self.put(int(s[1]) - i, int(s[0]), ch, self.col("variant" if i == 0 else "dim"))
+            lift = (climb / (dur - dissolve - ignite)) ** 2.2 * (H + rh + 4)
+            ry = ground - rh - lift
+            shake = random.choice((-1, 0, 1)) if u < ignite + 0.18 else 0
+            # pad + tower stay on the ground
+            self.put(ground + 1, 0, "▀" * W, self.C["dim"])
+            for yy in range(ground - rh + 1, ground + 1):
+                self.put(yy, rx - 4, "╫", self.C["dim"])
+            if lift < 2:
+                self.put(ground - rh + 2, rx - 3, "──┤", self.C["dim"])
+            # exhaust
+            n = 7 if u < ignite else 14
+            self.emit(rx + 4 + shake, ry + rh, n, "fire", vx=(-9, 9), vy=(22, 48), life=(0.22, 0.5))
+            self.tick_parts(H, W, ground=ground)
+            self.draw_parts(shake)
+            self.big_rocket(ry, rx + shake)
+            # the label decrypts across the middle
+            ly = max(1, H // 3)
+            lx = max(1, (W - swidth(text)) // 2)
+            for j, ch in enumerate(text):
+                when = 0.04 + j * 0.011
+                if u < when - 0.12 or ch == " ":
+                    continue
+                if u < when:
+                    self.put(ly, lx + j, random.choice(NOISE), self.C["dim"])
+                else:
+                    role = ("primary", "secondary", "tertiary")[min(2, j * 3 // max(1, len(text)))]
+                    self.put(ly, lx + j, ch, self.col(role) | curses.A_BOLD)
+            self.scr.refresh()
+            if self.scr.getch() != -1:
+                break
+
+    def power_off(self):
+        """Esc: the screen collapses like an old CRT switching off."""
+        if self.plain:
+            return
+        self.scr.timeout(10)
+        t0 = time.time()
+        squash, shrink = 0.13, 0.1
+        while True:
+            self.clock()
+            t = self.now - t0
+            if t > squash + shrink + 0.05:
+                break
+            H, W = self.scr.getmaxyx()
+            mid = H // 2
+            if t < squash:
+                self.draw(refresh=False, tick=False)
+                h = int((H / 2) * (1 - (t / squash) ** 2))
+                for y in range(H):
+                    if abs(y - mid) > h:
+                        self.put(y, 0, " " * W)
+                self.put(mid - h, 0, "━" * W, self.col("fg") | curses.A_BOLD)
+                self.put(mid + h, 0, "━" * W, self.col("fg") | curses.A_BOLD)
+            elif t < squash + shrink:
+                self.scr.erase()
+                w = max(1, int(W * (1 - (t - squash) / shrink) ** 2))
+                self.put(mid, (W - w) // 2, "━" * w, self.col("fg") | curses.A_BOLD)
+            else:
+                self.scr.erase()
+                self.put(mid, W // 2, "•", self.col("primary") | curses.A_BOLD)
+            self.scr.refresh()
+            if self.scr.getch() != -1:
+                break
+
+    # ── doing things ───────────────────────────────────────────────────────
+    def launch(self, app):
+        argv = app.argv
+        if not argv:
+            return self.say("that app has no command to run", "error")
+        try:
+            spawn(argv, app.cwd)
+        except OSError as e:
+            return self.say(f"couldn't start it: {e.strerror}", "error")
+        for a in (app, app.parent):  # an action counts for its app too
+            if a:
+                rec = self.state["launches"].setdefault(a.id, {"n": 0, "t": 0})
+                rec["n"] += 1
+                rec["t"] = time.time()
+        save_state(self.state)
+        self.liftoff(app.title)
+        return True
+
+    def shell(self, cmd, label):
+        try:
+            spawn(["sh", "-c", cmd])
+        except OSError as e:
+            return self.say(f"couldn't run it: {e.strerror}", "error")
+        self.liftoff(label)
+        return True
+
+    def pin(self, a):
+        p = self.state["pinned"]
+        if a.id in p:
+            p.remove(a.id)
+            self.say(f"unpinned {a.name}")
+        else:
+            p.insert(0, a.id)
+            self.say(f"{ICONS['star']} pinned {a.name} to the top", "yellow")
+            self.burst_on_selected(12)
+        save_state(self.state)
+
+    def hide(self, a):
+        h = self.state["hidden"]
+        if a.id in h:
+            h.remove(a.id)
+            self.say(f"{a.name} is back in the list")
+        else:
+            h.append(a.id)
+            self.say(f"hid {a.name} · see the hidden tab to bring it back", "dim")
+            H, W = self.scr.getmaxyx()
+            y = LIST_Y + self.sel - self.top
+            for x in range(7, min(W, 7 + swidth(a.name))):  # the row crumbles away
+                self.emit(x, y, 1, "puff", vx=(-4, 4), vy=(1, 6), life=(0.3, 0.6))
+        save_state(self.state)
+
+    def burst_on_selected(self, n):
+        y = LIST_Y + self.sel - self.top
+        self.emit(4.5, y, n, "spark", vx=(-30, 30), vy=(-14, 4), life=(0.3, 0.55))
+
+    def read_escape(self):
+        """After ESC: alt+key, a focus report, or a lone ESC."""
+        self.scr.nodelay(True)
+        seq = ""
+        try:
+            for _ in range(6):
+                try:
+                    c = self.scr.get_wch()
+                except curses.error:
+                    break
+                if not isinstance(c, str):
+                    break
+                seq += c
+                if seq not in ("[", "O"):
+                    break
+        finally:
+            self.scr.nodelay(False)
+        return seq
+
+    def run(self):
+        try:
+            return self._run()
+        finally:
+            if not self.stay:
+                sys.stdout.write("\033[?1004l")
+                sys.stdout.flush()
+
+    def _run(self):
+        while True:
+            vis = self.draw()
+            self.scr.timeout(500 if self.plain else 15 if self.busy() else 40)
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            cur = vis[self.sel][0] if vis else None
+            H, _ = self.scr.getmaxyx()
+            if ch == curses.KEY_RESIZE:
+                continue
+            if ch == "\x03":
+                return
+            if ch == "\x1b":
+                seq = self.read_escape()
+                if seq == "[O":  # focus left the window
+                    if time.time() - self.t0 > 0.4:
+                        return
+                    continue
+                if seq == "[I":
+                    continue
+                arrow = {"[A": curses.KEY_UP, "[B": curses.KEY_DOWN, "[C": curses.KEY_RIGHT,
+                         "[D": curses.KEY_LEFT}.get(seq.replace("O", "[", 1) if seq[:1] == "O" else seq)
+                if arrow:  # a cursor key curses didn't recognise: handle it like one
+                    curses.ungetch(arrow)
+                    continue
+                if len(seq) == 1 and seq.isdigit() and seq != "0":
+                    n = int(seq) - 1
+                    if n < len(vis) and self.launch(vis[n][0]):
+                        return
+                    continue
+                if seq:
+                    continue
+                if self.actions_of:
+                    self.actions_of = None
+                    self.sel = 0
+                elif self.query:
+                    self.puff_query()
+                    self.query = ""
+                    self.sel = 0
+                else:
+                    self.power_off()
+                    return
+            elif ch in (curses.KEY_DOWN, "\x0e"):
+                self.sel += 1
+            elif ch == curses.KEY_UP:
+                self.sel = max(0, self.sel - 1)
+            elif ch == curses.KEY_NPAGE:
+                self.sel += H - 10
+            elif ch == curses.KEY_PPAGE:
+                self.sel = max(0, self.sel - (H - 10))
+            elif ch == curses.KEY_HOME:
+                self.sel = 0
+            elif ch == curses.KEY_END:
+                self.sel = max(0, len(vis) - 1)
+            elif ch == curses.KEY_RIGHT and cur and cur.actions and not self.actions_of:
+                self.actions_of = cur
+                self.sel = 0
+            elif ch == curses.KEY_LEFT and self.actions_of:
+                self.actions_of = None
+                self.sel = 0
+            elif ch in ("\t", curses.KEY_BTAB) and not self.actions_of:
+                step = 1 if ch == "\t" else -1
+                for _ in range(len(TABS)):
+                    self.tab = (self.tab + step) % len(TABS)
+                    if TABS[self.tab][0] != "hidden" or self.state["hidden"]:
+                        break
+                self.sel = 0
+                self.prev_ids = ()  # the whole list cascades in again
+                self.scr.clear()
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                if self.enter(cur):
+                    return
+            elif ch == "\x04":  # ctrl-d
+                self.details = not self.details
+                self.state["details"] = self.details
+                save_state(self.state)
+                self.scr.clear()
+            elif ch == "\x10" and cur and not cur.parent:  # ctrl-p
+                self.pin(cur)
+            elif ch == "\x18" and cur and not cur.parent:  # ctrl-x
+                self.hide(cur)
+            elif ch == "\x19" and cur:  # ctrl-y
+                cmd = " ".join(shlex.quote(p) for p in cur.argv)
+                if copy(cmd):
+                    self.say(f"copied “{fit(cmd, 40)}”", "green")
+                    self.burst_on_selected(8)
+                else:
+                    self.say("couldn't reach wl-copy", "error")
+            elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                if self.actions_of and not self.query:
+                    self.actions_of = None
+                if self.query:
+                    x = 4 + swidth(self.query) - 1
+                    self.emit(x, SEARCH_Y, 4, "puff", vx=(-6, 6), vy=(-3, 3), life=(0.2, 0.4))
+                self.query = self.query[:-1]
+                self.sel = 0
+            elif ch == "\x15":  # ctrl-u
+                self.puff_query()
+                self.query = ""
+                self.sel = 0
+            elif ch == "\x17":  # ctrl-w: delete a word
+                head = self.query.rstrip().rpartition(" ")[0]
+                self.query = head + " " if head else ""
+                self.sel = 0
+            elif isinstance(ch, str) and ch.isprintable():
+                if self.actions_of:
+                    self.actions_of = None
+                self.query += ch
+                self.sel = 0
+                x = 4 + swidth(self.query) - 1  # sparks fly off each key you type
+                self.emit(x, SEARCH_Y - 0.4, 6, "spark", vx=(-26, 26), vy=(-6, 3), life=(0.2, 0.45))
+
+    def puff_query(self):
+        for i in range(swidth(self.query)):
+            self.emit(4 + i, SEARCH_Y, 1, "puff", vx=(-5, 5), vy=(-4, 4), life=(0.25, 0.5))
+
+    def enter(self, cur):
+        m = self.mode()
+        q = self.query[1:].strip()
+        if m == "calc":
+            try:
+                val = calc(q)
+            except Exception:
+                self.say("that isn't a sum I can do", "error")
+                return False
+            if copy(val):
+                self.liftoff(f"{val} → clipboard")
+                return True
+            self.say("couldn't reach wl-copy", "error")
+            return False
+        if m == "run":
+            return bool(q) and self.shell(q, q)
+        if m == "web":
+            return bool(q) and self.shell("xdg-open " + shlex.quote(SEARCH_URL + urllib.parse.quote_plus(q)),
+                                          f"searching “{q}”")
+        if cur:
+            return bool(self.launch(cur))
+        if self.query.strip():
+            return self.shell(self.query.strip(), self.query.strip())
+        return False
+
+
+def list_mode():
+    s = load_state()
+    for a in gather():
+        hid = " (hidden)" if a.id in s["hidden"] else ""
+        print(f"{a.category or '-':<9} {a.name:<34} {a.id}{hid}")
+        for act in a.actions:
+            print(f"{'':<9}   › {act.name}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description="App launcher.")
+    ap.add_argument("--plain", action="store_true", help="no animations")
+    ap.add_argument("--stay", action="store_true", help="don't close when focus leaves the window")
+    ap.add_argument("--list", action="store_true", help="print the apps and exit")
+    a = ap.parse_args()
+    if a.list or not sys.stdout.isatty():
+        return list_mode()
+    os.environ.setdefault("ESCDELAY", "25")
+    plain = a.plain or bool(os.environ.get("NO_COLOR"))
+    try:
+        curses.wrapper(lambda s: Launcher(s, plain, a.stay).run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,3 @@
+# AUR programs. The installer asks before installing these.
+brave-bin localsend sublime-text-4 omawrite cliamp pacseek
+arduino-ide-bin vesc-tool elegoo-slicer-bin orca-slicer-latest-bin

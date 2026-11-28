@@ -1,0 +1,35 @@
+# "wanderer" -- built around Caspar David Friedrich, Wanderer above the Sea of Fog (c. 1818, Kunsthalle
+# Hamburg). Dark crag, cold fog, pale lilac peaks, a hint of russet rock.
+mode = "dark"
+
+accent = "#93adc8"
+secondary = "#88b3b8"
+tertiary = "#ada7cc"
+selection = "#2d343c"
+muted = "#4a535d"
+
+background = "#14171b"
+dark_background = "#0f1215"
+darker_background = "#0b0d0f"
+lighter_background = "#21262c"
+
+foreground = "#dfe5ea"
+dark_foreground = "#858f99"
+light_foreground = "#bac3cb"
+bright_foreground = "#f2f5f7"
+
+red = "#cc7f62"
+yellow = "#d9be88"
+orange = "#d49e70"
+green = "#93a98d"
+cyan = "#88b3b8"
+blue = "#93adc8"
+magenta = "#ada7cc"
+brown = "#5c4330"
+
+bright_red = "#dfa085"
+bright_yellow = "#e9d4a8"
+bright_green = "#b2c4ac"
+bright_cyan = "#a9cbcf"
+bright_blue = "#b3c7db"
+bright_magenta = "#c8c3df"

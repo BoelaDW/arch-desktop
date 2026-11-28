@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# SUPER+SHIFT+V: pick an entry from cliphist and put it back on the clipboard.
+# Alt+Delete on the picker wipes the whole history.
+set -euo pipefail
+command -v cliphist >/dev/null || { notify-send "Clipboard" "cliphist not installed"; exit 1; }
+
+pick="$(cliphist list | rofi -dmenu -i -p clipboard -display-columns 2 \
+        -kb-custom-1 'Alt+Delete' -theme-str 'window {width: 700px;} listview {lines: 12;}')" && rc=0 || rc=$?
+case $rc in
+    0)  cliphist decode <<<"$pick" | wl-copy ;;
+    10) cliphist wipe && notify-send -a clipboard "Clipboard" "History cleared" ;;
+esac

@@ -1,0 +1,35 @@
+# "the-kiss" -- built around Klimt, The Kiss (1907-08, Belvedere). Gold leaf on black, the
+# flower meadow, red and violet blossoms on her dress.
+mode = "dark"
+
+accent = "#e2b63c"
+secondary = "#6fb09a"
+tertiary = "#8eb24c"
+selection = "#33291a"
+muted = "#5a4c2c"
+
+background = "#14110a"
+dark_background = "#0f0d08"
+darker_background = "#0a0905"
+lighter_background = "#231d11"
+
+foreground = "#eee1b6"
+dark_foreground = "#918563"
+light_foreground = "#d2c597"
+bright_foreground = "#faf0cd"
+
+red = "#da5f3e"
+yellow = "#e2b63c"
+orange = "#e2893c"
+green = "#8eb24c"
+cyan = "#6fb09a"
+blue = "#7b80d8"
+magenta = "#b783d6"
+brown = "#6b5020"
+
+bright_red = "#ea8466"
+bright_yellow = "#f0d070"
+bright_green = "#adca72"
+bright_cyan = "#94c9b6"
+bright_blue = "#a0a4e6"
+bright_magenta = "#cea4e6"

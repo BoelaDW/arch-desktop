@@ -1,0 +1,132 @@
+/* Colors come from the shared theme folder (see ~/.config/theme/colors.conf);
+   regenerated from the current wallpaper by matugen/wallpaper-theme.sh by default.
+   Only bg/fg/fg-dim/primary/secondary/tertiary/error are exported there -- the
+   semantic aliases below are derived from those so status colors stay in sync
+   with the wallpaper theme instead of hardcoding hex here. */
+@import url("../theme/waybar.css");
+
+@define-color status-ok   @primary;
+@define-color status-warn mix(@primary, @error, 0.55);
+@define-color status-crit @error;
+@define-color status-idle @fg-dim;
+
+* {
+    font-family: "JetBrainsMono Nerd Font";
+    font-size: 13px;
+    min-height: 0;
+}
+
+window#waybar {
+    background: alpha(@bg, 0.75);
+    border-radius: 12px;
+    color: @fg;
+}
+
+#workspaces button {
+    padding: 0 8px;
+    color: @fg-dim;
+    background: transparent;
+}
+
+#workspaces button.active {
+    color: @status-ok;
+}
+
+#workspaces button:hover {
+    color: @tertiary;
+}
+
+#window,
+#clock,
+#pulseaudio,
+#network,
+#bluetooth,
+#custom-claude-usage,
+#tray {
+    padding: 0 10px;
+    color: @fg;
+}
+
+#disk {
+    padding: 0 10px;
+    color: @status-idle;
+}
+
+#custom-cpu-spark,
+#custom-mem-spark,
+#custom-temp-spark {
+    padding: 0 6px;
+    margin: 4px 1px;
+    border-radius: 6px;
+    background: alpha(@status-ok, 0.12);
+    color: @status-ok;
+    font-weight: bold;
+}
+
+#custom-cpu-spark.warning,
+#custom-mem-spark.warning,
+#custom-temp-spark.warning {
+    background: alpha(@status-warn, 0.15);
+    color: @status-warn;
+}
+
+#custom-cpu-spark.critical,
+#custom-mem-spark.critical,
+#custom-temp-spark.critical {
+    background: alpha(@status-crit, 0.18);
+    color: @status-crit;
+}
+
+#custom-cpu-spark.unknown,
+#custom-mem-spark.unknown,
+#custom-temp-spark.unknown {
+    color: @status-idle;
+}
+
+#clock {
+    color: @primary;
+    font-weight: bold;
+}
+
+#network {
+    color: @tertiary;
+}
+
+#network.disconnected {
+    color: @status-crit;
+}
+
+#bluetooth {
+    color: @tertiary;
+}
+
+#bluetooth.off,
+#bluetooth.disabled {
+    color: @status-idle;
+}
+
+#pulseaudio {
+    color: @secondary;
+}
+
+#pulseaudio.muted {
+    color: @status-idle;
+}
+
+#custom-claude-usage {
+    color: @secondary;
+}
+
+#custom-crackhead {
+    padding: 0 10px;
+    color: @status-idle;
+}
+
+#custom-crackhead.active {
+    color: @status-crit;
+    font-weight: bold;
+}
+
+#tray {
+    color: @primary;
+}

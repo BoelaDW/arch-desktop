@@ -1,0 +1,17 @@
+# The other programs I use. The installer asks before installing these.
+# browsers, media, creative
+firefox vlc vlc-plugin-ffmpeg obs-studio kdenlive gimp mpd rmpc yazi
+# making things: CAD / electronics / 3D printing
+kicad kicad-library kicad-library-3d f3d arduino-cli
+# games
+steam gamemode lib32-gamemode mangohud lib32-mangohud wine
+# printing
+cups cups-pk-helper system-config-printer ghostscript
+# system tools
+gparted smartmontools openrgb i2c-tools fastfetch openssh ufw android-tools
+# dev
+nodejs npm jdk21-openjdk vim
+# local AI
+ollama-vulkan
+# misc
+proton-vpn-gtk-app perl-image-exiftool python-mutagen python-pypdf

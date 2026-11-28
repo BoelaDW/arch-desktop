@@ -1,0 +1,2 @@
+# AUR packages the desktop uses. Installed with yay.
+bibata-cursor-theme-bin bluetuith

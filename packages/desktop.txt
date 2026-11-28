@@ -1,0 +1,19 @@
+# Everything the desktop itself needs. Installed with pacman --needed.
+# window manager + session
+hyprland hypridle hyprlock hyprpaper hyprpolkitagent xdg-desktop-portal-hyprland
+qt5-wayland qt6-wayland ly
+# bar, launcher bits, notifications, wallpaper, theming
+waybar rofi dunst libnotify awww matugen
+adw-gtk-theme papirus-icon-theme ttf-jetbrains-mono-nerd
+# terminal + shell
+kitty starship bash-completion fzf bat eza zoxide btop htop
+# clipboard, screenshots, media keys
+cliphist wl-clipboard grim slurp playerctl pamixer
+# sound
+pipewire pipewire-alsa pipewire-jack pipewire-pulse wireplumber gst-plugin-pipewire libpulse
+# network + bluetooth
+networkmanager bluez bluez-utils blueman
+# files
+nautilus gvfs-mtp xdg-utils 7zip unzip wget
+# scripts (theme, liftoff, toolbox, sweep...) and the AUR helper
+python python-pillow uv git github-cli base-devel pciutils

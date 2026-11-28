@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Open the fullscreen ASCII screensaver (hypridle calls this; also bound to SUPER+SHIFT+Z).
+pgrep -f -- "--class Screensaver" >/dev/null && exit 0
+exec kitty --class Screensaver \
+  -o font_size=13 -o background=#000000 -o background_opacity=1 \
+  -o window_padding_width=0 -o cursor_shape=block -o confirm_os_window_close=0 \
+  -e "$HOME/.local/bin/screensaver-run"

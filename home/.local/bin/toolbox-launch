@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# SUPER+T: open the toolbox menu in a floating kitty window (focus it if already open).
+if hyprctl clients -j | grep -q '"class": "floating-toolbox"'; then
+  exec hyprctl dispatch 'hl.dsp.focus({ window = "class:floating-toolbox" })'
+fi
+export PATH="$HOME/.local/bin:$PATH"
+exec kitty --class floating-toolbox -o confirm_os_window_close=0 -e "$HOME/.local/bin/toolbox"

@@ -1,0 +1,35 @@
+# "starry-night" -- built around Van Gogh, The Starry Night (1889, MoMA). Swirling ultramarine night,
+# moon-yellow halos, the black-green cypress, the lit windows of Saint-Remy.
+mode = "dark"
+
+accent = "#f2c84b"
+secondary = "#7fb6d6"
+tertiary = "#5b8be6"
+selection = "#24315a"
+muted = "#3e4c78"
+
+background = "#0e1426"
+dark_background = "#0a0f1d"
+darker_background = "#070a14"
+lighter_background = "#1a2442"
+
+foreground = "#e8e4c6"
+dark_foreground = "#8089ad"
+light_foreground = "#c3c8da"
+bright_foreground = "#f8f2cf"
+
+red = "#e0694f"
+yellow = "#f2c84b"
+orange = "#ec9a42"
+green = "#7fae6e"
+cyan = "#7fb6d6"
+blue = "#5b8be6"
+magenta = "#a491e0"
+brown = "#5a4426"
+
+bright_red = "#f08b72"
+bright_yellow = "#f9df85"
+bright_green = "#a3c98f"
+bright_cyan = "#a8d2e8"
+bright_blue = "#8aaef2"
+bright_magenta = "#c2b4f0"

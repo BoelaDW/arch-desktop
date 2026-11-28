@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# freecad-update: fetch the latest FreeCAD weekly AppImage from GitHub and
+# install it under ~/.local/opt/freecad, with a menu entry that always
+# launches the newest build.
+#
+#   freecad-update            update if a newer weekly exists
+#   freecad-update --force    re-download the latest even if installed
+#   freecad-update --status   show installed vs latest, don't download
+#   freecad-update --rollback switch back to the previous kept build
+#
+# Set FREECAD_UPDATE_NOTIFY=1 to get desktop notifications (used by the timer
+# and the menu action).
+set -euo pipefail
+
+REPO="FreeCAD/FreeCAD"
+DIR="$HOME/.local/opt/freecad"
+BUILDS="$DIR/builds"
+CURRENT="$DIR/freecad.AppImage"     # symlink -> builds/<file>
+KEEP=3                               # builds to keep for rollback
+APPS="$HOME/.local/share/applications"
+ICONS="$HOME/.local/share/icons/hicolor"
+NOTIFY="${FREECAD_UPDATE_NOTIFY:-0}"
+
+log()    { printf '%s\n' "$*"; }
+notify() { [[ $NOTIFY == 1 ]] && notify-send -a "FreeCAD updater" -i org.freecad.FreeCAD "$@" || true; }
+die()    { log "error: $*" >&2; notify -u critical "FreeCAD update failed" "$*"; exit 1; }
+
+installed_tag() {
+    [[ -L $CURRENT ]] || return 0
+    basename "$(readlink "$CURRENT")" | sed -E 's/^FreeCAD_(weekly-[0-9.]+)-Linux.*/\1/'
+}
+
+# Prints "<tag> <appimage-url> <sha256-url>" for the newest weekly-* release.
+latest_release() {
+    curl -fsSL --retry 3 -H 'Accept: application/vnd.github+json' \
+        "https://api.github.com/repos/$REPO/releases?per_page=30" |
+    python3 -I -c '
+import json, sys
+for r in json.load(sys.stdin):
+    if not r["tag_name"].startswith("weekly-"):
+        continue
+    assets = {a["name"]: a["browser_download_url"] for a in r["assets"]}
+    img = [n for n in assets if n.endswith("-Linux-x86_64.AppImage")]
+    if img:
+        print(r["tag_name"], assets[img[0]], assets.get(img[0] + "-SHA256.txt", "-"))
+        break
+'
+}
+
+write_launcher() {
+    # Same LD_PRELOAD the pacman package used (system libdrm for amdgpu).
+    cat > "$DIR/freecad" <<EOF
+#!/bin/sh
+LD_PRELOAD=/usr/lib64/libdrm.so.2:/usr/lib64/libdrm_amdgpu.so.1:/usr/lib64/libdrm_intel.so.1 exec "$CURRENT" "\$@"
+EOF
+    chmod +x "$DIR/freecad"
+    ln -sfn "$DIR/freecad" "$HOME/.local/bin/freecad"
+}
+
+write_desktop() {
+    mkdir -p "$APPS"
+    # Same file name as the system entry, so it overrides it instead of
+    # showing a second FreeCAD in the menu.
+    cat > "$APPS/org.freecad.FreeCAD.desktop" <<EOF
+[Desktop Entry]
+Name=FreeCAD
+GenericName=CAD Application
+Comment=Feature based Parametric Modeler (weekly $(installed_tag))
+Exec=$DIR/freecad %F
+TryExec=$DIR/freecad
+Terminal=false
+Type=Application
+Icon=org.freecad.FreeCAD
+Categories=Graphics;Science;Education;Engineering;X-CNC;
+StartupNotify=true
+StartupWMClass=FreeCAD
+MimeType=application/x-extension-fcstd;model/obj;image/vnd.dwg;image/vnd.dxf;model/vnd.collada+xml;application/iges;model/iges;model/step;model/step+zip;model/stl;application/vnd.shp;model/vrml;
+Actions=update;rollback;
+
+[Desktop Action update]
+Name=Update to latest weekly
+Exec=env FREECAD_UPDATE_NOTIFY=1 $HOME/.local/bin/freecad-update
+
+[Desktop Action rollback]
+Name=Roll back to previous build
+Exec=env FREECAD_UPDATE_NOTIFY=1 $HOME/.local/bin/freecad-update --rollback
+EOF
+    update-desktop-database -q "$APPS" 2>/dev/null || true
+}
+
+install_icon() {
+    # Pull the icon out of the AppImage so the menu entry doesn't depend on
+    # the pacman package still being installed.
+    [[ -f $ICONS/scalable/apps/org.freecad.FreeCAD.svg ]] && return 0
+    local tmp; tmp=$(mktemp -d)
+    ( cd "$tmp" && "$CURRENT" --appimage-extract 'usr/share/icons/hicolor/scalable/apps/*' >/dev/null 2>&1 ) || true
+    local svg; svg=$(find "$tmp" -name 'org.freecad.FreeCAD.svg' -print -quit)
+    if [[ -n $svg ]]; then
+        mkdir -p "$ICONS/scalable/apps"
+        cp "$svg" "$ICONS/scalable/apps/"
+        gtk-update-icon-cache -q -t "$ICONS" 2>/dev/null || true
+    fi
+    rm -rf "$tmp"
+}
+
+prune() {
+    local keep_target; keep_target=$(basename "$(readlink "$CURRENT")")
+    ls -1 "$BUILDS"/*.AppImage 2>/dev/null | sort -r | tail -n +$((KEEP + 1)) | while read -r f; do
+        [[ $(basename "$f") == "$keep_target" ]] || rm -f "$f"
+    done
+}
+
+finish() {
+    write_launcher
+    write_desktop
+    install_icon
+}
+
+cmd_status() {
+    local have; have=$(installed_tag)
+    read -r tag _ _ < <(latest_release) || die "couldn't query GitHub releases"
+    log "installed: ${have:-none}"
+    log "latest:    $tag"
+    log "kept:      $(ls -1 "$BUILDS" 2>/dev/null | sed -E 's/FreeCAD_(weekly-[0-9.]+).*/\1/' | sort -r | tr '\n' ' ')"
+}
+
+cmd_rollback() {
+    local cur prev
+    cur=$(basename "$(readlink "$CURRENT")")
+    prev=$(ls -1 "$BUILDS" | sort -r | grep -A1 -Fx "$cur" | sed -n 2p)
+    [[ -n $prev ]] || die "no older build kept to roll back to"
+    ln -sfn "$BUILDS/$prev" "$CURRENT"
+    finish
+    log "rolled back to $(installed_tag)"
+    notify "FreeCAD rolled back" "Now on $(installed_tag)"
+}
+
+cmd_update() {
+    local force=$1 have tag url shaurl file
+    mkdir -p "$BUILDS" "$HOME/.local/bin"
+    have=$(installed_tag)
+    read -r tag url shaurl < <(latest_release) || die "couldn't query GitHub releases"
+    [[ -n ${tag:-} ]] || die "no weekly release found"
+
+    if [[ $tag == "$have" && $force == 0 ]]; then
+        log "already on $tag"
+        finish
+        notify "FreeCAD is up to date" "$tag"
+        return 0
+    fi
+
+    file=$(basename "$url")
+    log "downloading $tag ..."
+    notify "Updating FreeCAD" "Downloading $tag"
+    curl -fL --retry 3 --progress-bar -o "$BUILDS/$file.part" "$url" || die "download failed"
+
+    if [[ $shaurl != "-" ]]; then
+        local want got
+        want=$(curl -fsSL --retry 3 "$shaurl" | awk '{print $1; exit}')
+        got=$(sha256sum "$BUILDS/$file.part" | awk '{print $1}')
+        [[ $want == "$got" ]] || { rm -f "$BUILDS/$file.part"; die "SHA256 mismatch for $file"; }
+        log "sha256 ok"
+    fi
+
+    chmod +x "$BUILDS/$file.part"
+    mv -f "$BUILDS/$file.part" "$BUILDS/$file"
+    ln -sfn "$BUILDS/$file" "$CURRENT"   # atomic; a running FreeCAD keeps its old file
+    finish
+    prune
+    log "installed $tag${have:+ (was $have)}"
+    notify "FreeCAD updated" "Now on $tag${have:+ (was $have)}"
+}
+
+case "${1:-}" in
+    "")          cmd_update 0 ;;
+    --force)     cmd_update 1 ;;
+    --status)    cmd_status ;;
+    --rollback)  cmd_rollback ;;
+    -h|--help)   sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *)           die "unknown option: $1 (try --help)" ;;
+esac

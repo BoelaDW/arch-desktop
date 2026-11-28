@@ -1,0 +1,36 @@
+/* Grid layout for `theme menu` (~/.local/bin/theme): one preview card per
+   preset. Colors and base styling come from config.rasi. */
+@import "config.rasi"
+
+window {
+    width: 1240px;
+}
+
+listview {
+    columns: 4;
+    lines: 3;
+    spacing: 10px;
+    fixed-columns: true;
+    flow: horizontal;
+}
+
+element {
+    orientation: vertical;
+    padding: 8px;
+    spacing: 6px;
+    border-radius: 10px;
+}
+
+element-icon {
+    size: 270px;
+    horizontal-align: 0.5;
+}
+
+element-text {
+    horizontal-align: 0.5;
+}
+
+element selected {
+    background-color: @accent;
+    text-color: @bg0;
+}

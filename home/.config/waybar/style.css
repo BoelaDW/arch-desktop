@@ -117,6 +117,20 @@ window#waybar {
     color: @secondary;
 }
 
+#custom-skywatch {
+    padding: 0 10px;
+    color: @secondary;
+}
+
+#custom-skywatch.offline,
+#custom-skywatch.stale {
+    color: @fg-dim;
+}
+
+#custom-skywatch.storm {
+    color: @error;
+}
+
 #custom-crackhead {
     padding: 0 10px;
     color: @status-idle;

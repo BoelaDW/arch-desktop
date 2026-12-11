@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+# Quiet twinkling night sky for hyprlock (same sky as the Ly login screen).
+# Prints the current frame as Pango markup; hyprlock re-runs it on a timer.
+# Colours are re-read from ~/.config/theme/colors.conf every frame, so a theme
+# switch shows up straight away.
+import os, re, sys, time
+sys.path.insert(0, os.path.expanduser("~/.local/share/ly-theme"))
+from starfield import LOOP, TICK, sky, frame
+
+W, H = int(os.environ.get("SKY_W", 176)), int(os.environ.get("SKY_H", 42))
+
+def theme():
+    vals = {}
+    try:
+        for m in re.finditer(r'^(\w+)="(#[0-9a-fA-F]{6})"', open(os.path.expanduser(
+                "~/.config/theme/colors.conf")).read(), re.M):
+            vals[m[1]] = m[2]
+    except OSError:
+        pass
+    return {"dim": vals.get("fg_dim", "#666666"), "fg": vals.get("foreground", "#cccccc"),
+            "accent": vals.get("secondary", "#33cccc")}
+
+stars, events = sky(W, H)
+tick = int(time.time() / TICK) % LOOP
+colours = theme()
+lines = []
+for row in frame(W, H, stars, events.get(tick, {})):
+    out = []
+    for ch, role in row:
+        out.append(ch if role is None else f'<span foreground="{colours[role]}">{ch}</span>')
+    lines.append("".join(out))
+print("\n".join(lines))

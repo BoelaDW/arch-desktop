@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""
+lightsout - power menu (SUPER+M): lock, suspend, log out, reboot, shut down.
+
+  lightsout            the menu (tui-float lightsout opens it floating)
+  lightsout --plain    no animations
+
+←/→ or tab picks, ⏎ runs, or press the letter on the card. Log out, reboot and
+shut down give a 3-second countdown that any key cancels.
+"""
+import curses
+import os
+import platform
+import pwd
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K
+
+ICONS = {
+    "lock": ["  ┌───┐  ", "  │   │  ", " ┌┴───┴┐ ", " │  ●  │ ", " └─────┘ "],
+    "suspend": ["    ▄▄▄  ", "  ▄▀  ▀  ", "  █      ", "  ▀▄  ▄  ", "    ▀▀▀  "],
+    "logout": [" ┌───┐   ", " │   │   ", " │  ●│──▶", " │   │   ", " └───┘   "],
+    "reboot": ["  ╭───▶  ", " ╱     ╲ ", " │     │ ", " ╲     ╱ ", "  ╰───╯  "],
+    "shutdown": ["    ╷    ", "  ╭ │ ╮  ", " │  │  │ ", " │     │ ", "  ╰───╯  "],
+}
+# (id, label, hotkey, colour role, needs countdown)
+ACTIONS = [
+    ("lock", "lock", "l", "secondary", False),
+    ("suspend", "suspend", "s", "blue", False),
+    ("logout", "log out", "o", "yellow", True),
+    ("reboot", "reboot", "r", "tertiary", True),
+    ("shutdown", "shut down", "p", "error", True),
+]
+
+
+def uptime():
+    try:
+        s = float(open("/proc/uptime").read().split()[0])
+    except (OSError, ValueError):
+        return "?"
+    d, s = divmod(int(s), 86400)
+    h, s = divmod(s, 3600)
+    m = s // 60
+    return (f"{d}d " if d else "") + f"{h}h {m:02d}m"
+
+
+def command(aid):
+    if aid == "lock":
+        return ["loginctl", "lock-session"]
+    if aid == "suspend":
+        return ["systemctl", "suspend"]          # hypridle locks before sleep
+    if aid == "logout":
+        if shutil.which("hyprshutdown"):
+            return ["hyprshutdown"]
+        return ["hyprctl", "dispatch", "hl.dsp.exit()"]
+    if aid == "reboot":
+        return ["systemctl", "reboot"]
+    return ["systemctl", "poweroff"]
+
+
+class App(K.Base):
+    NAME = "lights out"
+    REVEAL = "glitch"          # stylebook picks (2026-11-29)
+    IDLE = "glitch"
+    FONT_STYLE = "round"
+    BANNER_COLOR = "mono"
+    SPINNER = "|/-\\"
+    LOADER = "blocks"
+    SELECT = "arrow"
+    CHIPS = "trailing"
+    ENTRANCE = "flash"
+    MIN = (80, 16)
+
+    def __init__(self, scr, plain):
+        super().__init__(scr, plain)
+        self.sel = 0
+        self.user = pwd.getpwuid(os.getuid()).pw_name
+        self.host = platform.node()
+        self.kernel = platform.release()
+
+    def card(self, y, x, w, i, on):
+        aid, label, key, role, _ = ACTIONS[i]
+        if not self.rowin(i):
+            return
+        col = self.C.get(role, self.C["fg"])
+        frame = self.rowattr(col | curses.A_BOLD if on else self.C["dim"], False)
+        self.box(y, x, 10, w, frame)
+        icon = ICONS[aid]
+        t = time.time()
+        for r, line in enumerate(icon):
+            self.put(y + 1 + r, x + (w - len(line)) // 2, line,
+                     (col | curses.A_BOLD) if on else self.C["variant"])
+        if on and not self.plain:
+            if aid == "suspend":   # zZ drifting up from the moon
+                ph = int(t * 3) % 4
+                self.put(y + 3 - ph // 2, x + w - 4, "zZ"[ph % 2], col)
+            elif aid == "reboot":
+                spin = "◐◓◑◒"[int(t * 6) % 4]
+                self.put(y + 3, x + w // 2, spin, col)
+            elif aid == "shutdown":
+                if int(t * 2) % 2:
+                    self.put(y + 1, x + w // 2, "╷", self.C["dim"])
+        mark = self._rowstyle()[1] if on else ""
+        self.center(y + 7, f"{mark} {label}".strip(), (self.C["fg"] | curses.A_BOLD) if on else self.C["dim"], x, w)
+        self.put(y + 8, x + (w - 3) // 2, f" {key} ", self.chip() if on else self.C["dim"])
+
+    def draw(self):
+        fr = self.frame()
+        if not fr:
+            return
+        H, W = fr
+        self.banner(0, 2)
+        bx = self.banner_w + 5
+        self.put(0, bx, f"{self.user}@{self.host}", self.C["fg"] | curses.A_BOLD)
+        self.put(1, bx, f"up {uptime()} · linux {self.kernel}", self.C["dim"])
+        n = len(ACTIONS)
+        gap = 2
+        w = min(17, (W - 4 - gap * (n - 1)) // n)
+        total = n * w + gap * (n - 1)
+        x0 = (W - total) // 2
+        y = max(4, (H - 2 - 10) // 2 + 1)
+        for i in range(n):
+            self.card(y, x0 + i * (w + gap), w, i, i == self.sel)
+        self.footer([("←→", "pick"), ("⏎", "go"), ("l s o r p", "shortcut"), ("esc", "cancel")], H, W)
+        self.show()
+
+    def go(self, i):
+        aid, label, _, _, careful = ACTIONS[i]
+        self.sel = i
+        if careful and not self.countdown(label.replace("log out", "logging out")
+                                          .replace("reboot", "rebooting")
+                                          .replace("shut down", "shutting down")):
+            self.say("cancelled", "yellow")
+            return None
+        cmd = command(aid)
+        return lambda: subprocess.Popen(cmd, start_new_session=True,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) and 0
+
+    def run(self):
+        def bulbs(y, W, t):      # a row of lights coming on, then going out right to left
+            n = 11
+            on = min(n, int(t * 30))
+            off = max(0, int((t - 0.45) * 40))
+            row = ""
+            for i in range(n):
+                row += ("●" if i < on and i < n - off else "○") + " "
+            self.center(y + 1, row.rstrip(), self.C["yellow"])
+        self.intro(extra=bulbs, minimum=0.75, text="")
+        keys = {a[2]: i for i, a in enumerate(ACTIONS)}
+        while True:
+            self.draw()
+            ch = self.key()
+            if ch is None or ch == curses.KEY_RESIZE:
+                continue
+            if ch in ("\x1b", "q", "\x03"):
+                return None
+            if ch in (curses.KEY_RIGHT, "\t", "j"):
+                self.sel = (self.sel + 1) % len(ACTIONS)
+            elif ch in (curses.KEY_LEFT, curses.KEY_BTAB, "h", "k"):
+                self.sel = (self.sel - 1) % len(ACTIONS)
+            elif ch in ("\n", "\r", curses.KEY_ENTER, " "):
+                r = self.go(self.sel)
+                if r:
+                    return r
+            elif ch in keys:
+                r = self.go(keys[ch])
+                if r:
+                    return r
+
+
+if __name__ == "__main__":
+    sys.exit(K.main(App, "Power menu: lock, suspend, log out, reboot, shut down."))

@@ -1,0 +1,1103 @@
+#!/usr/bin/env python3
+"""
+airwave - network manager TUI (replaces nmtui; SUPER+N / waybar network click).
+
+  airwave            the menu (airwave-launch opens it in a floating window)
+  airwave --plain    same menu, no animations
+  airwave --list     print visible Wi-Fi networks and exit
+
+Talks to NetworkManager through nmcli. Shows the live connection (signal and
+traffic graphs, IP, gateway, DNS), every Wi-Fi network around you merged per
+name (bands, access points, security, saved or not), your saved profiles and
+your network devices. Connect, disconnect, forget, rescan, join hidden
+networks, toggle the Wi-Fi radio and share a saved password as a QR code.
+"""
+import argparse
+import collections
+import curses
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+try:  # colours from ~/.config/theme/colors.conf, shared by all my TUIs
+    import theme_tui
+except ImportError:
+    theme_tui = None
+import tui_kit as K  # noqa: E402
+
+NOISE = "░▒▓<>/\\|*+#%=~01"
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPARK = " ▁▂▃▄▅▆▇█"
+WIFI_ICONS = ["\U000f092f", "\U000f091f", "\U000f0922", "\U000f0925", "\U000f0928"]
+I_WIFI_OFF = "\U000f092e"
+I_ETH = "\U000f0200"
+I_VPN = "\U000f0582"
+I_LOCK = ""
+I_STAR = ""
+I_LINK = ""
+I_DEV = "\U000f0379"
+I_TOWER = "\U000f0928"
+I_PC = "\U000f0379"
+TABS = [("wi-fi", "networks around you"), ("saved", "saved profiles"), ("devices", "network hardware")]
+TYPE_ICON = {"802-11-wireless": "\U000f0928", "wifi": "\U000f0928", "802-3-ethernet": I_ETH,
+             "ethernet": I_ETH, "vpn": I_VPN, "wireguard": I_VPN, "loopback": "",
+             "bridge": "", "wifi-p2p": "\U000f0928", "tun": I_VPN}
+
+
+# ── text helpers ────────────────────────────────────────────────────────────
+
+def cwidth(c):
+    if unicodedata.combining(c):
+        return 0
+    return 2 if unicodedata.east_asian_width(c) in "WF" else 1
+
+
+def swidth(s):
+    return sum(cwidth(c) for c in s)
+
+
+def fit(s, w):
+    if w <= 0:
+        return ""
+    if swidth(s) <= w:
+        return s
+    out, used = [], 0
+    for c in s:
+        if used + cwidth(c) > w - 1:
+            break
+        out.append(c)
+        used += cwidth(c)
+    return "".join(out) + "…"
+
+
+def rate(n):
+    n = float(n)
+    for u in ("B", "K", "M", "G"):
+        if n < 1024 or u == "G":
+            return f"{n:.0f} {u}/s" if u == "B" else f"{n:.1f} {u}/s"
+        n /= 1024
+
+
+def ago(t):
+    if not t:
+        return "never"
+    d = time.time() - t
+    if d < 90:
+        return "just now"
+    if d < 3600:
+        return f"{d / 60:.0f} min ago"
+    if d < 86400:
+        return f"{d / 3600:.0f} h ago"
+    if d < 86400 * 60:
+        return f"{d / 86400:.0f} days ago"
+    return f"{d / 86400 / 30.4:.0f} months ago"
+
+
+def band(freq):
+    if freq < 3000:
+        return "2.4G"
+    if freq < 5925:
+        return "5G"
+    return "6G"
+
+
+def spark(vals, w):
+    vals = list(vals)[-w:]
+    if not vals:
+        return ""
+    top = max(vals) or 1
+    return "".join(SPARK[min(8, round(v / top * 8))] for v in vals)
+
+
+# ── nmcli ───────────────────────────────────────────────────────────────────
+
+def run(args, timeout=10, c_locale=True):
+    # C locale keeps nmcli's output parseable; the QR drawing needs the real one
+    env = {**os.environ, "LC_ALL": "C"} if c_locale else None
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, env=env)
+        return p.returncode, p.stdout, p.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out"
+    except FileNotFoundError:
+        return 127, "", f"{args[0]} not found"
+
+
+def nm(*args, timeout=10):
+    return run(["nmcli", *args], timeout)
+
+
+def tsplit(line):
+    """Split nmcli terse output (':' separated, '\\:' escaped)."""
+    out, cur, esc = [], [], False
+    for ch in line:
+        if esc:
+            cur.append(ch)
+            esc = False
+        elif ch == "\\":
+            esc = True
+        elif ch == ":":
+            out.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    out.append("".join(cur))
+    return out
+
+
+class AP:
+    """One network name, merged over all its access points / bands."""
+    def __init__(self, ssid):
+        self.ssid = ssid
+        self.signal = 0
+        self.security = ""
+        self.in_use = False
+        self.bssids = []      # (bssid, chan, freq, rate, signal, in_use)
+
+    @property
+    def bands(self):
+        return sorted({band(f) for _, _, f, _, _, _ in self.bssids}, key=lambda b: float(b[:-1]))
+
+    @property
+    def secure(self):
+        return self.security not in ("", "--")
+
+    @property
+    def enterprise(self):
+        return "802.1X" in self.security
+
+
+class Profile:
+    __slots__ = ("name", "uuid", "type", "ts", "auto", "device", "active", "ssid", "keymgmt")
+
+    def __init__(self, f):
+        self.name, self.uuid, self.type = f[0], f[1], f[2]
+        self.ts = int(f[3] or 0)
+        self.auto = f[4] == "yes"
+        self.device = f[5]
+        self.active = f[6] == "yes"
+        self.ssid = ""
+        self.keymgmt = ""
+
+    @property
+    def wifi(self):
+        return self.type in ("802-11-wireless", "wifi")
+
+
+_ssid_cache = {}
+
+
+def gather():
+    d = {"radio": True, "devices": [], "aps": [], "profiles": [], "wifi_dev": None,
+         "info": {}, "default_dev": None, "hidden": 0, "error": None}
+    rc, out, err = nm("radio", "wifi")
+    if rc == 127:
+        d["error"] = "nmcli isn't installed"
+        return d
+    d["radio"] = out.strip() == "enabled"
+    rc, out, err = nm("-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device", "status")
+    if rc:
+        d["error"] = err or "NetworkManager isn't answering"
+        return d
+    for line in out.splitlines():
+        f = tsplit(line)
+        if len(f) >= 4:
+            d["devices"].append({"dev": f[0], "type": f[1], "state": f[2], "con": f[3]})
+            if f[1] == "wifi" and not d["wifi_dev"]:
+                d["wifi_dev"] = f[0]
+    # Wi-Fi networks (cached scan results; rescans are separate and slow)
+    if d["wifi_dev"] and d["radio"]:
+        rc, out, _ = nm("-t", "-f", "IN-USE,BSSID,SSID,CHAN,FREQ,RATE,SIGNAL,SECURITY",
+                        "device", "wifi", "list", "--rescan", "no")
+        by = collections.OrderedDict()
+        for line in out.splitlines():
+            f = tsplit(line)
+            if len(f) < 8:
+                continue
+            inuse, bssid, ssid, chan, freq, rt, sig, sec = f[:8]
+            if not ssid:
+                d["hidden"] += 1
+                continue
+            ap = by.setdefault(ssid, AP(ssid))
+            s = int(sig or 0)
+            fq = int(re.sub(r"\D", "", freq) or 0)
+            ap.bssids.append((bssid, chan, fq, rt, s, inuse == "*"))
+            if inuse == "*":
+                ap.in_use = True
+            if s > ap.signal:
+                ap.signal = s
+            if sec and sec != "--":
+                ap.security = sec
+        for ap in by.values():
+            ap.bssids.sort(key=lambda b: -b[4])
+        d["aps"] = list(by.values())
+    # saved profiles
+    rc, out, _ = nm("-t", "-f", "NAME,UUID,TYPE,TIMESTAMP,AUTOCONNECT,DEVICE,ACTIVE", "connection", "show")
+    for line in out.splitlines():
+        f = tsplit(line)
+        if len(f) >= 7:
+            p = Profile(f)
+            if p.wifi:
+                if p.uuid not in _ssid_cache:
+                    _, o, _ = nm("-t", "-g", "802-11-wireless.ssid,802-11-wireless-security.key-mgmt",
+                                 "connection", "show", p.uuid)
+                    lines = o.splitlines() + ["", ""]
+                    _ssid_cache[p.uuid] = (lines[0] or p.name, lines[1])
+                p.ssid, p.keymgmt = _ssid_cache[p.uuid]
+            d["profiles"].append(p)
+    # which device carries the default route, and its addresses
+    rc, out, _ = run(["ip", "route", "show", "default"])
+    m = re.search(r"\bdev (\S+)", out)
+    d["default_dev"] = m.group(1) if m else None
+    dev = d["default_dev"] or d["wifi_dev"]
+    if dev:
+        rc, out, _ = nm("-t", "-f", "GENERAL.CONNECTION,GENERAL.TYPE,IP4.ADDRESS,IP4.GATEWAY,IP4.DNS,GENERAL.HWADDR",
+                        "device", "show", dev)
+        info = {"dev": dev, "dns": []}
+        for line in out.splitlines():
+            k, _, v = line.partition(":")
+            v = v.replace("\\:", ":")
+            if k == "GENERAL.CONNECTION":
+                info["con"] = v
+            elif k == "GENERAL.TYPE":
+                info["type"] = v
+            elif k.startswith("IP4.ADDRESS") and "ip" not in info:
+                info["ip"] = v
+            elif k == "IP4.GATEWAY":
+                info["gw"] = v
+            elif k.startswith("IP4.DNS"):
+                info["dns"].append(v)
+            elif k == "GENERAL.HWADDR":
+                info["mac"] = v
+        d["info"] = info
+    return d
+
+
+def read_bytes(dev):
+    try:
+        base = f"/sys/class/net/{dev}/statistics/"
+        with open(base + "rx_bytes") as a, open(base + "tx_bytes") as b:
+            return int(a.read()), int(b.read())
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+# ── the app ─────────────────────────────────────────────────────────────────
+
+class App(K.Base):
+    NAME = "airwave"
+    REVEAL = "decrypt"         # stylebook picks (2026-11-29)
+    IDLE = "glitch"
+    FONT_STYLE = "round"
+    BANNER_COLOR = "mono"
+    SPINNER = "|/-\\"
+    LOADER = "blocks"
+    SELECT = "arrow"
+    CHIPS = "trailing"
+    ENTRANCE = "flash"
+    MIN = (64, 16)
+
+    def __init__(self, scr, plain):
+        K.Base.__init__(self, scr, plain)
+        self.data = None
+        self.lock = threading.Lock()
+        self.tab = 0
+        self.sel = self.top = 0
+        self.query = ""
+        self.searching = False
+        self.msg = None
+        self._modal = 0
+        self.busy = None            # (text, started) while an action runs
+        self.scanning = False
+        self.last_scan = 0.0
+        self.poke = threading.Event()
+        self.rx = collections.deque(maxlen=120)
+        self.tx = collections.deque(maxlen=120)
+        self.sig = collections.deque(maxlen=120)
+        self.prev_bytes = None
+        self.prev_t = 0.0
+
+    # ── drawing primitives (put/box/hl/chip/banner come from tui_kit.Base) ──
+    def bars(self, sig):
+        """▂▄▆█ with the unlit part dimmed, coloured by strength."""
+        n = 0 if sig <= 0 else 1 + (sig >= 35) + (sig >= 55) + (sig >= 75)
+        col = self.C["green"] if sig >= 60 else self.C["yellow"] if sig >= 35 else self.C["red"]
+        return "▂▄▆█"[:n], "▂▄▆█"[n:], col
+
+    def wifi_icon(self, sig):
+        return WIFI_ICONS[min(4, sig // 20)]
+
+    def say(self, text, col="green"):
+        self.msg = (text, col, time.time())
+
+    # ── background ───────────────────────────────────────────────────────
+    def poller(self):
+        while True:
+            d = gather()
+            with self.lock:
+                self.data = d
+            self.poke.wait(3.0)
+            self.poke.clear()
+
+    def refresh_now(self):
+        self.poke.set()
+
+    def rescan(self, quiet=False):
+        if self.scanning:
+            return
+        d = self.data
+        if not d or not d["wifi_dev"] or not d["radio"]:
+            if not quiet:
+                self.say("wi-fi is off — w turns it on", "yellow")
+            return
+
+        def go():
+            self.scanning = True
+            nm("device", "wifi", "rescan", timeout=15)
+            time.sleep(2.5)            # results trickle in after the call returns
+            self.refresh_now()
+            time.sleep(0.6)
+            self.scanning = False
+            self.last_scan = time.time()
+        threading.Thread(target=go, daemon=True).start()
+
+    def action(self, text, fn):
+        """Run fn() in the background with the packet animation; fn returns (ok, msg)."""
+        if self.busy:
+            self.say("hang on, still working…", "yellow")
+            return
+
+        def go():
+            try:
+                ok, m = fn()
+            except Exception as ex:  # keep the UI alive whatever nmcli does
+                ok, m = False, str(ex)
+            self.busy = None
+            self.say(m, "green" if ok else "red")
+            self.refresh_now()
+        self.busy = (text, time.time())
+        threading.Thread(target=go, daemon=True).start()
+
+    def sample(self):
+        d = self.data
+        dev = d and (d["default_dev"] or d["wifi_dev"])
+        now = time.time()
+        if now - self.prev_t < 1.0:
+            return
+        b = read_bytes(dev) if dev else None
+        if b and self.prev_bytes and self.prev_bytes[0] == dev:
+            dt = now - self.prev_t
+            self.rx.append(max(0, (b[0] - self.prev_bytes[1][0]) / dt))
+            self.tx.append(max(0, (b[1] - self.prev_bytes[1][1]) / dt))
+        self.prev_bytes = (dev, b) if b else None
+        self.prev_t = now
+        cur = self.current_ap()
+        used = next((b for b in cur.bssids if b[5]), None) if cur else None
+        self.sig.append(used[4] if used else 0)
+
+    # ── model views ──────────────────────────────────────────────────────
+    def current_ap(self):
+        d = self.data
+        if not d:
+            return None
+        return next((a for a in d["aps"] if a.in_use), None)
+
+    def saved_for(self, ssid):
+        d = self.data
+        if not d:
+            return None
+        ps = [p for p in d["profiles"] if p.wifi and p.ssid == ssid]
+        return max(ps, key=lambda p: (p.active, p.ts)) if ps else None
+
+    def visible(self):
+        d = self.data
+        if not d:
+            return []
+        q = self.query.lower()
+        if self.tab == 0:
+            items = [a for a in d["aps"] if q in a.ssid.lower()]
+            items.sort(key=lambda a: (not a.in_use, self.saved_for(a.ssid) is None, -a.signal))
+        elif self.tab == 1:
+            items = [p for p in d["profiles"] if p.type != "loopback" and q in p.name.lower()]
+            items.sort(key=lambda p: (not p.active, -p.ts))
+        else:
+            items = [x for x in d["devices"] if q in x["dev"].lower() and x["type"] != "loopback"]
+        return items
+
+    # ── loading screen ───────────────────────────────────────────────────
+    def load(self):
+        threading.Thread(target=self.poller, daemon=True).start()
+
+        def tower(y, W, t):      # radio waves rippling out of a tower
+            waves = "".join(")" if (i - t * 14) % 6 < 1 else " " for i in range(10))
+            left = "".join("(" if c == ")" else " " for c in reversed(waves))
+            line = left + f" {I_TOWER} " + waves
+            self.put(y, (W - swidth(line)) // 2, line, self.C["secondary"])
+        self.intro(lambda: self.data is not None, tower, "asking NetworkManager…", minimum=0.75)
+        self.rescan(quiet=True)
+
+    # ── main drawing ─────────────────────────────────────────────────────
+    def draw(self):
+        if self.T and self.T.maybe_reload():
+            self.scr.clear()
+        self.sample()
+        H, W = self.scr.getmaxyx()
+        self.scr.erase()
+        if W < 64 or H < 16:
+            self.put(0, 0, "airwave needs 64×16 · make the window bigger", self.C["yellow"])
+            self.scr.refresh()
+            return []
+        d = self.data
+        self.banner(0, 2)
+        bx = self.banner_w + 5
+        self.status(d, bx, W)
+
+        # tabs + scan state
+        x = bx
+        for i, (t, _) in enumerate(TABS):
+            label = f" {t} "
+            self.put(2, x, label, self.chip() if i == self.tab else self.C["dim"])
+            x += swidth(label) + 1
+        if self.scanning:
+            sweep = "◜◝◞◟"[int(time.time() * 8) % 4]
+            self.put(2, x + 1, f"{sweep} scanning", self.C["secondary"])
+        elif self.last_scan:
+            self.put(2, x + 1, f"scanned {ago(self.last_scan)}", self.C["dim"])
+
+        # graphs
+        gw = max(10, (W - 34) // 2)
+        down = self.rx[-1] if self.rx else 0
+        up = self.tx[-1] if self.tx else 0
+        self.put(4, 2, "↓", self.C["green"] | curses.A_BOLD)
+        self.put(4, 4, f"{rate(down):>10}", self.C["fg"])
+        self.put(4, 16, spark(self.rx, gw), self.C["green"])
+        self.put(5, 2, "↑", self.C["tertiary"] | curses.A_BOLD)
+        self.put(5, 4, f"{rate(up):>10}", self.C["fg"])
+        self.put(5, 16, spark(self.tx, gw), self.C["tertiary"])
+        sx = 18 + gw
+        if self.current_ap():
+            self.put(4, sx, "signal", self.C["dim"])
+            sv = list(self.sig)
+            self.put(5, sx, "".join(SPARK[min(8, round(v / 100 * 8))] for v in sv[-(W - sx - 3):]),
+                     self.C["secondary"])
+        self.put(6, 0, "─" * W, self.C["dim"])
+
+        # search line (only while searching or filtered)
+        top = 7
+        if self.searching or self.query:
+            blink = "▏" if self.plain or int(time.time() * 2) % 2 else " "
+            self.put(7, 2, "❯ ", self.C["primary"] | curses.A_BOLD)
+            self.put(7, 4, (self.query + blink) if self.searching else self.query, self.C["fg"] | curses.A_BOLD)
+            top = 8
+
+        vis = self.visible()
+        wide = W >= 100
+        lw = max(44, W * 55 // 100) if wide else W - 1
+        rows = H - top - 2
+        self.sel = max(0, min(self.sel, len(vis) - 1)) if vis else 0
+        if self.sel < self.top:
+            self.top = self.sel
+        if self.sel >= self.top + rows:
+            self.top = self.sel - rows + 1
+        self.top = max(0, min(self.top, max(0, len(vis) - rows)))
+        for i, item in enumerate(vis[self.top:self.top + rows]):
+            if not self.rowin(i):
+                continue
+            on = self.top + i == self.sel
+            y = top + i
+            self.rowfill(y, 1, lw - 1, on)
+            self.rowmark(y, 1, on)
+            [self.row_ap, self.row_profile, self.row_device][self.tab](item, y, lw, on)
+        if not vis:
+            self.empty(d, top + 1)
+        if wide:
+            for y in range(top, H - 2):
+                self.put(y, lw + 1, "│", self.C["dim"])
+            if vis:
+                [self.detail_ap, self.detail_profile, self.detail_device][self.tab](
+                    vis[self.sel], top, lw + 3, W - lw - 4)
+        self.footer(H, W)
+        if not self._modal:      # a modal draws on top first: one refresh, no flicker
+            self.scr.refresh()
+        return vis
+
+    def status(self, d, x, W):
+        if self.busy:
+            text, t0 = self.busy
+            n = 14
+            pos = int((time.time() - t0) * 10) % n
+            track = "".join("•" if i == pos else "·" for i in range(n))
+            self.put(0, x, f"{I_PC} {track} {I_TOWER}", self.C["secondary"])
+            self.put(0, x + n + 6, fit(text, W - x - n - 8), self.C["fg"] | curses.A_BOLD)
+        elif not d or d["error"]:
+            self.put(0, x, f"{I_WIFI_OFF}  {(d or {}).get('error') or 'no data yet'}", self.C["error"] | curses.A_BOLD)
+        else:
+            info = d["info"]
+            cur = self.current_ap()
+            if not d["radio"] and not info.get("con"):
+                self.put(0, x, f"{I_WIFI_OFF}  wi-fi is off", self.C["yellow"] | curses.A_BOLD)
+            elif d["default_dev"] and info.get("con"):
+                if cur and info.get("dev") == d["wifi_dev"]:
+                    used = next((b for b in cur.bssids if b[5]), cur.bssids[0])
+                    lit, unlit, col = self.bars(used[4])
+                    self.put(0, x, self.wifi_icon(used[4]), col)
+                    self.put(0, x + 3, cur.ssid, self.C["fg"] | curses.A_BOLD)
+                    cx = x + 4 + swidth(cur.ssid)
+                    self.put(0, cx, lit, col)
+                    self.put(0, cx + len(lit), unlit, self.C["dim"])
+                    self.put(0, cx + 5, f"{used[4]}% · {band(used[2])} ch{used[1]} · {used[3]}", self.C["dim"])
+                else:
+                    self.put(0, x, f"{TYPE_ICON.get(info.get('type'), I_LINK)}  {info['con']}",
+                             self.C["fg"] | curses.A_BOLD)
+                    self.put(0, x + 4 + swidth(info["con"]), f"via {info['dev']}", self.C["dim"])
+            else:
+                self.put(0, x, f"{I_WIFI_OFF}  offline", self.C["error"] | curses.A_BOLD)
+            if info.get("ip"):
+                dns = ", ".join(info.get("dns", [])[:2])
+                line = f"{info['ip']}  gw {info.get('gw') or '—'}" + (f"  dns {dns}" if dns else "")
+                self.put(1, x, line, self.C["variant"])
+
+    def row_ap(self, a, y, lw, on):
+        p = self.saved_for(a.ssid)
+        lit, unlit, col = self.bars(a.signal)
+        self.put(y, 3, lit, self.rowattr(col, on))
+        self.put(y, 3 + len(lit), unlit, self.rowattr(self.C["dim"], on))
+        name_w = lw - 30
+        self.put(y, 8, fit(a.ssid, name_w), self.rowattr((self.C["primary"] if a.in_use else self.C["fg"])
+                                                    | (curses.A_BOLD if on or a.in_use else 0), on))
+        self.put(y, lw - 21, "/".join(a.bands), self.rowattr(self.C["dim"], on))
+        if a.secure:
+            self.put(y, lw - 11, I_LOCK, self.rowattr(self.C["yellow"] if a.enterprise else self.C["dim"], on))
+        if a.in_use:
+            self.put(y, lw - 8, "● on", self.rowattr(self.C["green"] | curses.A_BOLD, on))
+        elif p:
+            self.put(y, lw - 8, f"{I_STAR} saved", self.rowattr(self.C["secondary"], on))
+
+    def row_profile(self, p, y, lw, on):
+        self.put(y, 3, TYPE_ICON.get(p.type, I_LINK), self.rowattr(self.C["secondary"], on))
+        self.put(y, 6, fit(p.name, lw - 30), self.rowattr((self.C["primary"] if p.active else self.C["fg"])
+                                                     | (curses.A_BOLD if on or p.active else 0), on))
+        self.put(y, lw - 22, f"{ago(p.ts):>12}", self.rowattr(self.C["dim"], on))
+        if p.active:
+            self.put(y, lw - 8, "● on", self.rowattr(self.C["green"] | curses.A_BOLD, on))
+        elif not p.auto:
+            self.put(y, lw - 8, "manual", self.rowattr(self.C["dim"], on))
+
+    def row_device(self, x, y, lw, on):
+        st = x["state"]
+        col = self.C["green"] if st.startswith("connected") else self.C["yellow"] if "connecting" in st \
+            else self.C["dim"]
+        self.put(y, 3, TYPE_ICON.get(x["type"], I_DEV), self.rowattr(self.C["secondary"], on))
+        self.put(y, 6, x["dev"], self.rowattr(self.C["fg"] | (curses.A_BOLD if on else 0), on))
+        self.put(y, 22, fit(x["con"] or "—", lw - 46), self.rowattr(self.C["variant"], on))
+        self.put(y, lw - 22, fit(st, 21), self.rowattr(col, on))
+
+    def empty(self, d, y):
+        if self.query:
+            self.put(y, 6, f"(·_·)  nothing matches “{self.query}”", self.C["dim"])
+        elif self.tab == 0 and d and not d["radio"]:
+            self.put(y, 6, f"{I_WIFI_OFF}  the wi-fi radio is off", self.C["yellow"])
+            self.put(y + 1, 6, "press w to switch it on", self.C["dim"])
+        elif self.tab == 0 and d and not d["wifi_dev"]:
+            self.put(y, 6, "(·_·)  no wi-fi adapter found", self.C["dim"])
+        elif self.tab == 0:
+            self.put(y, 6, "((  ))  no networks in range yet — r rescans", self.C["dim"])
+        else:
+            self.put(y, 6, "(·_·)  nothing here", self.C["dim"])
+
+    # ── detail panes ─────────────────────────────────────────────────────
+    def kv(self, y, x, w, k, v, col=None):
+        self.put(y, x, f"{k:<10}", self.C["dim"])
+        self.put(y, x + 10, fit(str(v), w - 10), col or self.C["fg"])
+
+    def detail_ap(self, a, y, x, w):
+        p = self.saved_for(a.ssid)
+        self.put(y, x, fit(a.ssid, w), self.C["primary"] | curses.A_BOLD)
+        y += 2
+        lit, unlit, col = self.bars(a.signal)
+        self.kv(y, x, w, "signal", f"{a.signal}%  {lit}", col)
+        self.kv(y + 1, x, w, "security", a.security or "open (no password)",
+                self.C["yellow"] if not a.secure else None)
+        self.kv(y + 2, x, w, "bands", " · ".join(a.bands))
+        if p:
+            self.kv(y + 3, x, w, "saved", f"as “{p.name}”, used {ago(p.ts)}", self.C["secondary"])
+            self.kv(y + 4, x, w, "joins", "automatically" if p.auto else "only when you pick it")
+        else:
+            self.kv(y + 3, x, w, "saved", "no", self.C["dim"])
+        y += 6
+        self.put(y, x, f"access points ({len(a.bssids)})", self.C["dim"])
+        for i, (bssid, chan, freq, rt, sig, used) in enumerate(a.bssids[:8]):
+            mark = "●" if used else " "
+            self.put(y + 1 + i, x, mark, self.C["green"])
+            self.put(y + 1 + i, x + 2, fit(f"{bssid}  {band(freq):>4} ch{chan:<3} {sig:>3}%  {rt}", w - 2),
+                     self.C["fg"] if used else self.C["variant"])
+        y += 2 + min(8, len(a.bssids))
+        if a.in_use:
+            hint = "⏎ disconnect · s share password"
+        elif a.enterprise and not p:
+            hint = "enterprise (802.1X) login: e opens the editor"
+        elif p:
+            hint = "⏎ connect · f forget · a autoconnect · s share"
+        else:
+            hint = "⏎ connect" + (" (asks for the password)" if a.secure else "")
+        self.put(y, x, fit(hint, w), self.C["dim"])
+
+    def detail_profile(self, p, y, x, w):
+        self.put(y, x, fit(p.name, w), self.C["primary"] | curses.A_BOLD)
+        y += 2
+        self.kv(y, x, w, "type", p.type)
+        self.kv(y + 1, x, w, "state", "active on " + p.device if p.active else "not active",
+                self.C["green"] if p.active else self.C["dim"])
+        self.kv(y + 2, x, w, "last used", ago(p.ts))
+        self.kv(y + 3, x, w, "joins", "automatically" if p.auto else "only when you pick it")
+        if p.wifi:
+            self.kv(y + 4, x, w, "network", p.ssid)
+            self.kv(y + 5, x, w, "security", p.keymgmt or "open")
+        self.kv(y + 7, x, w, "uuid", p.uuid, self.C["dim"])
+        hint = ("⏎ disconnect" if p.active else "⏎ connect") + " · f forget · a autoconnect"
+        self.put(y + 9, x, fit(hint, w), self.C["dim"])
+        self.put(y + 10, x, fit("e edit" + (" · s share password" if p.wifi else ""), w), self.C["dim"])
+
+    def detail_device(self, dv, y, x, w):
+        self.put(y, x, dv["dev"], self.C["primary"] | curses.A_BOLD)
+        y += 2
+        self.kv(y, x, w, "type", dv["type"])
+        self.kv(y + 1, x, w, "state", dv["state"])
+        self.kv(y + 2, x, w, "profile", dv["con"] or "—")
+        info = self.data["info"] if self.data else {}
+        if info.get("dev") == dv["dev"]:
+            self.kv(y + 3, x, w, "address", info.get("ip", "—"))
+            self.kv(y + 4, x, w, "gateway", info.get("gw", "—"))
+            self.kv(y + 5, x, w, "mac", info.get("mac", "—"), self.C["dim"])
+        connected = dv["state"].startswith("connected")
+        self.put(y + 7, x, "⏎ " + ("disconnect" if connected else "connect"), self.C["dim"])
+
+    def footer(self, H, W):
+        self.put(H - 2, 0, "─" * W, self.C["dim"])
+        if self.msg and time.time() - self.msg[2] < 5:
+            self.put(H - 2, 2, f" {self.msg[0]} ", self.C[self.msg[1]] | curses.A_BOLD)
+        keys = [("⏎", "connect"), ("r", "rescan"), ("⇥", "tab"), ("/", "search"), ("f", "forget"),
+                ("s", "share"), ("h", "hidden"), ("w", "radio"), ("e", "edit"), ("q", "quit")]
+        self.keys_line(H - 1, 1, keys, W)
+
+    # ── modals ───────────────────────────────────────────────────────────
+    def ask(self, title, label, secret=False):
+        self._modal += 1
+        try:
+            return self._ask(title, label, secret)
+        finally:
+            self._modal -= 1
+
+    def _ask(self, title, label, secret=False):
+        """Text prompt in a box; returns the string or None on esc."""
+        text, show = "", False
+        while True:
+            self.draw()
+            H, W = self.scr.getmaxyx()
+            w = min(60, W - 4)
+            x, y = (W - w) // 2, H // 2 - 3
+            self.box(y, x, 6, w, self.C["primary"])
+            self.put(y, x + 2, f" {title} ", self.C["primary"] | curses.A_BOLD)
+            self.put(y + 2, x + 2, label, self.C["dim"])
+            shown = text if (show or not secret) else "•" * len(text)
+            blink = "▏" if int(time.time() * 2) % 2 else " "
+            self.put(y + 3, x + 2, fit(shown[-(w - 6):] + blink, w - 4), self.C["fg"] | curses.A_BOLD)
+            tip = "⏎ ok · esc cancel" + (" · ^r show" if secret else "")
+            self.put(y + 5, x + w - swidth(tip) - 3, f" {tip} ", self.C["dim"])
+            self.scr.refresh()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            if ch in ("\x1b", "\x03"):
+                return None
+            if ch in ("\n", "\r", curses.KEY_ENTER):
+                return text
+            if ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                text = text[:-1]
+            elif ch == "\x15":
+                text = ""
+            elif ch == "\x12":
+                show = not show
+            elif isinstance(ch, str) and ch.isprintable():
+                text += ch
+
+    def confirm(self, question):
+        self._modal += 1
+        try:
+            return self._confirm(question)
+        finally:
+            self._modal -= 1
+
+    def _confirm(self, question):
+        while True:
+            self.draw()
+            H, W = self.scr.getmaxyx()
+            w = min(max(swidth(question) + 6, 30), W - 4)
+            x, y = (W - w) // 2, H // 2 - 2
+            self.box(y, x, 5, w, self.C["error"])
+            self.put(y + 1, x + 3, fit(question, w - 6), self.C["fg"] | curses.A_BOLD)
+            self.put(y + 3, x + 3, " y ", self.chip())
+            self.put(y + 3, x + 7, "yes    ", self.C["dim"])
+            self.put(y + 3, x + 14, " n ", self.chip())
+            self.put(y + 3, x + 18, "no", self.C["dim"])
+            self.scr.refresh()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            if ch in ("y", "Y"):
+                return True
+            if ch in ("n", "N", "\x1b", "q", "\x03"):
+                return False
+
+    def pager(self, title, lines, qr=(), foot=""):
+        self._modal += 1
+        try:
+            return self._pager(title, lines, qr, foot)
+        finally:
+            self._modal -= 1
+
+    def _pager(self, title, lines, qr=(), foot=""):
+        # QR codes are drawn white-on-black whatever the theme, so phones read them
+        curses.init_pair(40, curses.COLOR_WHITE, curses.COLOR_BLACK)
+        qattr = curses.color_pair(40)
+        body = list(lines) + list(qr) + ([""] + [foot] if foot else [])
+        while True:
+            self.draw()
+            H, W = self.scr.getmaxyx()
+            w = min(max([swidth(l) for l in body] + [swidth(title)]) + 6, W - 2)
+            h = min(len(body) + 4, H - 2)
+            x, y = (W - w) // 2, (H - h) // 2
+            self.box(y, x, h, w, self.C["primary"])
+            self.put(y, x + 2, f" {title} ", self.C["primary"] | curses.A_BOLD)
+            for i, l in enumerate(body[:h - 4]):
+                n = i - len(lines)
+                if 0 <= n < len(qr):
+                    self.put(y + 2 + i, x + (w - swidth(l)) // 2, l, qattr)
+                else:
+                    self.put(y + 2 + i, x + 3, l, self.C["dim"] if l == foot else self.C["fg"])
+            self.put(y + h - 1, x + w - 12, " any key ", self.C["dim"])
+            self.scr.refresh()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            if ch != curses.KEY_RESIZE:
+                return
+
+    def suspend(self, args):
+        """Run a full-screen program (nmtui-edit) and come back."""
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            subprocess.run(args)
+        except FileNotFoundError:
+            self.say(f"{args[0]} isn't installed", "red")
+        curses.reset_prog_mode()
+        self.scr.clear()
+        self.refresh_now()
+
+    # ── actions ──────────────────────────────────────────────────────────
+    def activate(self, item):
+        d = self.data
+        if self.tab == 0:
+            a = item
+            p = self.saved_for(a.ssid)
+            if a.in_use:
+                act = next((pp for pp in d["profiles"] if pp.wifi and pp.active), None)
+                if act:
+                    self.action(f"leaving {a.ssid}…", lambda: self._down(act))
+                return
+            if p:
+                self.action(f"joining {a.ssid}…", lambda: self._up_saved(p, a.ssid))
+                return
+            if a.enterprise:
+                self.say("802.1X network: press e to set it up in the editor", "yellow")
+                return
+            pw = None
+            if a.secure:
+                pw = self.ask(f"join {a.ssid}", f"{I_LOCK} password ({a.security})", secret=True)
+                if pw is None:
+                    return
+            self.action(f"joining {a.ssid}…", lambda: self._join(a.ssid, pw))
+        elif self.tab == 1:
+            p = item
+            if p.active:
+                self.action(f"stopping {p.name}…", lambda: self._down(p))
+            else:
+                self.action(f"starting {p.name}…", lambda: self._up_saved(p, p.ssid or p.name))
+        else:
+            dv = item
+            if dv["state"].startswith("connected"):
+                self.action(f"disconnecting {dv['dev']}…", lambda: self._nm_ok(
+                    ["device", "disconnect", dv["dev"]], f"{dv['dev']} disconnected"))
+            else:
+                self.action(f"connecting {dv['dev']}…", lambda: self._nm_ok(
+                    ["--wait", "30", "device", "connect", dv["dev"]], f"{dv['dev']} connected"))
+
+    def _nm_ok(self, args, ok_msg):
+        rc, out, err = nm(*args, timeout=45)
+        return (rc == 0, ok_msg if rc == 0 else (err.replace("Error: ", "") or "failed"))
+
+    def _down(self, p):
+        return self._nm_ok(["connection", "down", "uuid", p.uuid], f"disconnected from {p.name}")
+
+    def _up_saved(self, p, ssid):
+        rc, out, err = nm("--wait", "30", "connection", "up", "uuid", p.uuid, timeout=45)
+        if rc == 0:
+            return True, f"connected to {ssid}"
+        if "Secrets were required" in err or "secrets" in err.lower() or "802-11-wireless-security" in err:
+            self._need_pw = (p, ssid)
+            return False, "the saved password was refused — press ⏎ again to enter a new one"
+        return False, err.replace("Error: ", "") or "couldn't connect"
+
+    def _join(self, ssid, pw):
+        before = {p.uuid for p in self.data["profiles"]}
+        args = ["--wait", "30", "device", "wifi", "connect", ssid]
+        if pw:
+            args += ["password", pw]
+        if self.data["wifi_dev"]:
+            args += ["ifname", self.data["wifi_dev"]]
+        rc, out, err = nm(*args, timeout=45)
+        if rc == 0:
+            return True, f"connected to {ssid}"
+        # don't leave a broken profile behind after a wrong password
+        _, o, _ = nm("-t", "-f", "UUID,NAME", "connection", "show")
+        for line in o.splitlines():
+            f = tsplit(line)
+            if len(f) >= 2 and f[0] not in before and f[1] == ssid:
+                nm("connection", "delete", "uuid", f[0])
+        if "Secrets were required" in err or "property is invalid" in err:
+            return False, "wrong password"
+        return False, err.replace("Error: ", "") or "couldn't connect"
+
+    def retry_password(self):
+        p, ssid = self._need_pw
+        self._need_pw = None
+        pw = self.ask(f"join {ssid}", f"{I_LOCK} new password", secret=True)
+        if pw is None:
+            return
+
+        def go():
+            rc, _, err = nm("connection", "modify", "uuid", p.uuid, "wifi-sec.psk", pw)
+            if rc:
+                return False, err or "couldn't save the password"
+            return self._up_saved(p, ssid)
+        self.action(f"joining {ssid}…", go)
+
+    def profile_of(self, item):
+        if self.tab == 0:
+            return self.saved_for(item.ssid)
+        if self.tab == 1:
+            return item
+        return None
+
+    def forget(self, item):
+        p = self.profile_of(item)
+        if not p:
+            self.say("not a saved network", "yellow")
+            return
+        if self.confirm(f"forget “{p.name}” and its password?"):
+            self.action(f"forgetting {p.name}…", lambda: self._nm_ok(
+                ["connection", "delete", "uuid", p.uuid], f"forgot {p.name}"))
+
+    def toggle_auto(self, item):
+        p = self.profile_of(item)
+        if not p:
+            self.say("not a saved network", "yellow")
+            return
+        new = "no" if p.auto else "yes"
+        self.action("saving…", lambda: self._nm_ok(
+            ["connection", "modify", "uuid", p.uuid, "connection.autoconnect", new],
+            f"{p.name} " + ("joins automatically" if new == "yes" else "only joins when you pick it")))
+
+    def share(self, item):
+        p = self.profile_of(item)
+        if not p or not p.wifi:
+            self.say("pick a saved wi-fi network to share", "yellow")
+            return
+        rc, out, err = nm("-s", "-g", "802-11-wireless-security.psk", "connection", "show", p.uuid)
+        if rc:
+            self.say(err or "couldn't read the password", "red")
+            return
+        pw = out.strip()
+        lines = [f"network   {p.ssid}", f"password  {pw or '(open network)'}", ""]
+
+        qr = []
+        if shutil.which("qrencode"):
+            esc = lambda s: re.sub(r'([\\;,:"])', r"\\\1", s)
+            kind = "WPA" if pw else "nopass"
+            payload = f"WIFI:T:{kind};S:{esc(p.ssid)};P:{esc(pw)};;"
+            _, out, _ = run(["qrencode", "-t", "UTF8", "-m", "2", payload])
+            qr = out.rstrip("\n").splitlines()
+        elif p.active and shutil.which("script"):
+            # nmcli draws a QR itself, but only for the live network and only on a tty
+            dev = p.device or (self.data or {}).get("wifi_dev") or ""
+            _, out, _ = run(["script", "-qc", f"nmcli device wifi show-password ifname {dev}", "/dev/null"],
+                            c_locale=False)
+            body = re.sub(r"\x1b\[[0-9;]*m", "", out).replace("\r", "").split("\n")
+            qr = [l for l in body if "█" in l or "▀" in l or "▄" in l]
+        self.pager(f"share {p.ssid}", lines, qr=qr,
+                   foot="scan with a phone camera to join" if qr else
+                   "connect to it (or install qrencode) for a QR code")
+
+    def hidden(self):
+        if not self.data or not self.data["wifi_dev"]:
+            self.say("no wi-fi adapter", "red")
+            return
+        ssid = self.ask("hidden network", "network name (SSID)")
+        if not ssid:
+            return
+        pw = self.ask(f"join {ssid}", f"{I_LOCK} password (leave empty if open)", secret=True)
+        if pw is None:
+            return
+
+        def go():
+            args = ["--wait", "30", "device", "wifi", "connect", ssid, "hidden", "yes"]
+            if pw:
+                args += ["password", pw]
+            return self._nm_ok(args, f"connected to {ssid}")
+        self.action(f"looking for {ssid}…", go)
+
+    def radio(self):
+        on = self.data and self.data["radio"]
+        self.action("switching wi-fi " + ("off…" if on else "on…"), lambda: self._nm_ok(
+            ["radio", "wifi", "off" if on else "on"], "wi-fi " + ("off" if on else "on")))
+        if not on:
+            threading.Timer(3.0, lambda: self.rescan(quiet=True)).start()
+
+    def edit(self, item):
+        p = self.profile_of(item)
+        if p:
+            self.suspend(["nmtui-edit", p.name])
+        else:
+            self.suspend(["nmtui-edit"])
+
+    # ── loop ─────────────────────────────────────────────────────────────
+    def run(self):
+        self._need_pw = None
+        self.load()
+        while True:
+            vis = self.draw()
+            try:
+                ch = self.scr.get_wch()
+            except curses.error:
+                continue
+            cur = vis[self.sel] if vis else None
+            H, _ = self.scr.getmaxyx()
+            if ch == curses.KEY_RESIZE:
+                self.scr.clear()
+                continue
+            if ch == "\x03":
+                return
+            if self.searching:
+                if ch in ("\x1b",):
+                    self.searching, self.query = False, ""
+                elif ch in ("\n", "\r", curses.KEY_ENTER):
+                    self.searching = False
+                elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                    self.query = self.query[:-1]
+                elif ch in (curses.KEY_DOWN, curses.KEY_UP):
+                    self.sel += 1 if ch == curses.KEY_DOWN else -1
+                elif isinstance(ch, str) and ch.isprintable():
+                    self.query += ch
+                    self.sel = 0
+                self.scr.clear()
+                continue
+            if ch in ("\x1b", "q"):
+                if self.query:
+                    self.query = ""
+                    self.scr.clear()
+                else:
+                    return
+            elif ch in (curses.KEY_DOWN, "j", "\x0e"):
+                self.sel += 1
+            elif ch in (curses.KEY_UP, "k", "\x10"):
+                self.sel = max(0, self.sel - 1)
+            elif ch == curses.KEY_NPAGE:
+                self.sel += H - 10
+            elif ch == curses.KEY_PPAGE:
+                self.sel = max(0, self.sel - (H - 10))
+            elif ch in (curses.KEY_HOME, "g"):
+                self.sel = 0
+            elif ch in (curses.KEY_END, "G"):
+                self.sel = len(vis) - 1
+            elif ch in ("\t", curses.KEY_RIGHT, "l"):
+                self.tab = (self.tab + 1) % len(TABS)
+                self.sel = self.top = 0
+                self.scr.clear()
+            elif ch in (curses.KEY_BTAB, curses.KEY_LEFT):
+                self.tab = (self.tab - 1) % len(TABS)
+                self.sel = self.top = 0
+                self.scr.clear()
+            elif ch in ("1", "2", "3"):
+                self.tab = int(ch) - 1
+                self.sel = self.top = 0
+                self.scr.clear()
+            elif ch == "/":
+                self.searching = True
+            elif ch in ("\n", "\r", curses.KEY_ENTER, " "):
+                if self._need_pw:
+                    self.retry_password()
+                elif cur is not None:
+                    self.activate(cur)
+            elif ch == "r":
+                self.rescan()
+            elif ch == "f" and cur is not None:
+                self.forget(cur)
+            elif ch == "a" and cur is not None:
+                self.toggle_auto(cur)
+            elif ch == "s" and cur is not None:
+                self.share(cur)
+            elif ch == "h":
+                self.hidden()
+            elif ch == "w":
+                self.radio()
+            elif ch == "e":
+                self.edit(cur)
+            elif ch == "d":
+                act = next((p for p in (self.data or {}).get("profiles", []) if p.active
+                            and p.type != "loopback" and p.device == (self.data["default_dev"] or "")), None)
+                if act:
+                    self.action(f"stopping {act.name}…", lambda: self._down(act))
+
+
+def list_mode():
+    d = gather()
+    if d["error"]:
+        print(d["error"], file=sys.stderr)
+        return 1
+    aps = sorted(d["aps"], key=lambda a: -a.signal)
+    for a in aps:
+        mark = "*" if a.in_use else " "
+        print(f"{mark} {a.signal:>3}%  {'/'.join(a.bands):<8} {a.security or 'open':<12} {a.ssid}")
+    if d["hidden"]:
+        print(f"  (+{d['hidden']} hidden access points)")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Network manager TUI on top of nmcli.")
+    ap.add_argument("--plain", action="store_true", help="no animations")
+    ap.add_argument("--list", action="store_true", help="print wi-fi networks and exit")
+    a = ap.parse_args()
+    if a.list or not sys.stdout.isatty():
+        return list_mode()
+    os.environ.setdefault("ESCDELAY", "25")
+    plain = a.plain or bool(os.environ.get("NO_COLOR"))
+    try:
+        curses.wrapper(lambda s: App(s, plain).run())
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())

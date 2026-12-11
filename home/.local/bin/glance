@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+# glance - minimalist image viewer (GTK4); follows the desktop theme live
+"""
+glance [FILE|DIR ...]
+
+  one file      -> browse every image in its folder, starting at that file
+  folder(s)     -> every image inside
+  several files -> just those
+  nothing       -> current folder
+
+keys  ← → / h l / space backspace   prev / next      home end   first / last
+      scroll / + -                  zoom at cursor   0  fit      1  100 %
+      drag                          pan              r R  rotate
+      f / double-click              fullscreen       i  pin info
+      y                             copy path        ?  help     q esc  quit
+"""
+import os
+import re
+import sys
+import threading
+import time
+from collections import OrderedDict
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("PangoCairo", "1.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango, PangoCairo  # noqa: E402
+import cairo  # noqa: E402
+from PIL import Image, ImageOps, ImageSequence  # noqa: E402
+
+Image.MAX_IMAGE_PIXELS = 400_000_000
+CONF = os.path.expanduser("~/.config/theme/colors.conf")
+EXTS = {".png", ".jpg", ".jpeg", ".jpe", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+        ".avif", ".ico", ".tga", ".ppm", ".pgm", ".pbm", ".qoi", ".jfif", ".heic"}
+FONT = "JetBrainsMono Nerd Font"
+MAX_SIDE = 16384           # cairo tops out at 32767; keep memory sane
+ANIM_BUDGET = 600 << 20    # bytes of decoded frames before an animation plays as a still
+SPIN = "|/-\\"
+
+EMPTY_ART = r"""
+  .-------------------.
+  |  .-.              |
+  | (   )    .  *     |
+  |  '-'   /\    /\   |
+  |       /  \/\/  \  |
+  |  ____/          \_|
+  '-------------------'
+"""
+ERROR_ART = r"""
+   .---------.
+   |  x   x  |
+   |    ^    |
+   |  .---.  |
+   '---------'
+"""
+
+
+# ── theme ──────────────────────────────────────────────────────────────
+def read_theme():
+    t = {"background": "#111111", "surface_container": "#222222", "foreground": "#dddddd",
+         "fg_dim": "#888888", "primary": "#88aaff", "secondary": "#88ccbb",
+         "tertiary": "#cc88aa", "error": "#ee6655", "rounding": "8"}
+    try:
+        with open(CONF) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    t[k.strip()] = v.strip().strip("\"'")
+    except OSError:
+        pass
+    return t
+
+
+def rgb(h):
+    h = h.lstrip("#")
+    try:
+        return tuple(int(h[i:i + 2], 16) / 255 for i in (0, 2, 4))
+    except ValueError:
+        return (0.5, 0.5, 0.5)
+
+
+# ── files ──────────────────────────────────────────────────────────────
+def natural(s):
+    return [int(t) if t.isdigit() else t.casefold() for t in re.split(r"(\d+)", s)]
+
+
+def is_image(p):
+    return os.path.splitext(p)[1].lower() in EXTS and os.path.isfile(p)
+
+
+def images_in(d):
+    try:
+        names = sorted(os.listdir(d), key=natural)
+    except OSError:
+        return []
+    return [os.path.join(d, n) for n in names if not n.startswith(".") and is_image(os.path.join(d, n))]
+
+
+def collect(args):
+    """-> (list of paths, index to start at)"""
+    if not args:
+        args = ["."]
+    if len(args) == 1 and os.path.isfile(args[0]):
+        p = os.path.abspath(args[0])
+        files = images_in(os.path.dirname(p))
+        if p not in files:
+            files.insert(0, p)
+        return files, files.index(p)
+    out = []
+    for a in args:
+        a = os.path.abspath(os.path.expanduser(a))
+        if os.path.isdir(a):
+            out += images_in(a)
+        elif os.path.isfile(a):
+            out.append(a)
+    return out, 0
+
+
+# ── decoding (runs in a worker thread) ─────────────────────────────────
+def to_surface(im):
+    if im.mode not in ("RGBA", "RGB"):
+        im = im.convert("RGBA")
+    if max(im.size) > MAX_SIDE:
+        im.thumbnail((MAX_SIDE, MAX_SIDE), Image.LANCZOS)
+    w, h = im.size
+    buf = bytearray(im.convert("RGBA").convert("RGBa").tobytes("raw", "BGRa"))
+    surf = cairo.ImageSurface.create_for_data(buf, cairo.FORMAT_ARGB32, w, h, w * 4)
+    return surf, buf
+
+
+class Picture:
+    def __init__(self, path):
+        self.path = path
+        self.frames = []        # [(surface, keepalive buffer, duration ms)]
+        self.size = (0, 0)      # original pixel size (before any MAX_SIDE shrink)
+        self.error = None
+        try:
+            with Image.open(path) as im:
+                n = getattr(im, "n_frames", 1)
+                self.size = ImageOps.exif_transpose(im).size if n == 1 else im.size
+                if n > 1 and im.size[0] * im.size[1] * 4 * n <= ANIM_BUDGET:
+                    for fr in ImageSequence.Iterator(im):
+                        d = fr.info.get("duration") or 100
+                        s, b = to_surface(fr.convert("RGBA"))
+                        self.frames.append((s, b, max(20, int(d))))
+                else:
+                    im.seek(0)
+                    s, b = to_surface(ImageOps.exif_transpose(im))
+                    self.frames.append((s, b, 0))
+        except Exception as e:  # noqa: BLE001 - any decode failure becomes the error screen
+            msg = (str(e) or e.__class__.__name__).replace(f"'{path}'", "").replace(path, "")
+            self.error = " ".join(msg.split()) or "could not read this file"
+            self.frames = []
+
+    @property
+    def surf(self):
+        return self.frames[0][0] if self.frames else None
+
+
+# ── the window ─────────────────────────────────────────────────────────
+class Viewer(Gtk.ApplicationWindow):
+    def __init__(self, app, files, start):
+        super().__init__(application=app, title="glance")
+        self.set_decorated(False)
+        self.set_default_size(1100, 760)
+        self.files, self.i = files, start
+        self.theme, self.theme_mtime = read_theme(), self._mtime()
+        self.css = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), self.css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self._apply_css()
+
+        self.cache = OrderedDict()   # path -> Picture
+        self.pending = set()
+        self.pic = None
+        self.frame = 0
+        self.frame_timer = None
+        self.gen = 0
+        self.load_started = 0.0
+
+        self.zoom = None             # None = fit to window
+        self.pan = [0.0, 0.0]
+        self.rot = 0                 # quarter turns clockwise
+        self.cursor = None
+        self.fade_t = 0.0            # when the current image appeared
+        self.info_t = 0.0            # when the info pill was last poked
+        self.info_pinned = False
+        self.help = False
+        self.toast = None            # (text, time)
+        self.ticking = False
+
+        self.area = Gtk.DrawingArea(hexpand=True, vexpand=True, focusable=True)
+        self.area.set_draw_func(self.draw)
+        self.set_child(self.area)
+
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", self.on_key)
+        self.add_controller(key)
+
+        scroll = Gtk.EventControllerScroll.new(Gtk.EventControllerScrollFlags.BOTH_AXES)
+        scroll.connect("scroll", self.on_scroll)
+        self.area.add_controller(scroll)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", lambda _c, x, y: setattr(self, "cursor", (x, y)))
+        motion.connect("leave", lambda _c: setattr(self, "cursor", None))
+        self.area.add_controller(motion)
+
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.on_drag_begin)
+        drag.connect("drag-update", self.on_drag_update)
+        self.area.add_controller(drag)
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda _g, n, _x, _y: n == 2 and self.toggle_fullscreen())
+        self.area.add_controller(click)
+
+        pinch = Gtk.GestureZoom()
+        pinch.connect("begin", lambda *_: setattr(self, "pinch0", self.cur_scale()))
+        pinch.connect("scale-changed", self.on_pinch)
+        self.area.add_controller(pinch)
+
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect("drop", self.on_drop)
+        self.area.add_controller(drop)
+
+        GLib.timeout_add(1000, self.watch_theme)
+        self.show_current()
+
+    # ── theme ──
+    def _mtime(self):
+        try:
+            return os.stat(CONF).st_mtime
+        except OSError:
+            return 0
+
+    def _apply_css(self):
+        self.css.load_from_string(f"window {{ background: {self.theme['background']}; }}")
+
+    def watch_theme(self):
+        m = self._mtime()
+        if m != self.theme_mtime:
+            self.theme_mtime, self.theme = m, read_theme()
+            self._apply_css()
+            self.area.queue_draw()
+        return True
+
+    def col(self, cr, key, a=1.0):
+        r, g, b = rgb(self.theme.get(key, "#888888"))
+        cr.set_source_rgba(r, g, b, a)
+
+    # ── loading ──
+    def request(self, path, cb=None):
+        if path in self.cache:
+            self.cache.move_to_end(path)
+            if cb:
+                cb(self.cache[path])
+            return
+        if path in self.pending and not cb:
+            return
+        self.pending.add(path)
+
+        def work():
+            pic = Picture(path)
+            GLib.idle_add(done, pic)
+
+        def done(pic):
+            self.pending.discard(path)
+            self.cache[path] = pic
+            while len(self.cache) > 8:
+                self.cache.popitem(last=False)
+            if cb:
+                cb(pic)
+            return False
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_current(self):
+        self.gen += 1
+        gen = self.gen
+        self.stop_anim()
+        if not self.files:
+            self.pic = None
+            self.set_title("glance")
+            self.area.queue_draw()
+            return
+        path = self.files[self.i]
+        self.set_title(f"glance — {os.path.basename(path)}")
+        self.load_started = time.monotonic()
+
+        def ready(pic):
+            if gen != self.gen:
+                return
+            self.pic, self.frame = pic, 0
+            self.zoom, self.pan = None, [0.0, 0.0]
+            self.fade_t = self.info_t = time.monotonic()
+            self.start_anim()
+            self.kick()
+            for j in (self.i + 1, self.i - 1):          # warm the neighbours
+                if 0 <= j < len(self.files):
+                    self.request(self.files[j])
+
+        if path not in self.cache:
+            self.pic = None
+            self.kick()                                  # spinner while it decodes
+        self.request(path, ready)
+
+    # ── animated images ──
+    def start_anim(self):
+        if self.pic and len(self.pic.frames) > 1:
+            self.frame_timer = GLib.timeout_add(self.pic.frames[0][2], self.next_frame)
+
+    def next_frame(self):
+        self.frame = (self.frame + 1) % len(self.pic.frames)
+        self.area.queue_draw()
+        self.frame_timer = GLib.timeout_add(self.pic.frames[self.frame][2], self.next_frame)
+        return False
+
+    def stop_anim(self):
+        if self.frame_timer:
+            GLib.source_remove(self.frame_timer)
+            self.frame_timer = None
+
+    # ── animation ticker (fades, spinner) ──
+    def kick(self):
+        self.area.queue_draw()
+        if not self.ticking:
+            self.ticking = True
+            self.area.add_tick_callback(self.tick)
+
+    def tick(self, *_):
+        now = time.monotonic()
+        busy = (self.pic is None and self.files) or now - self.fade_t < 0.25 \
+            or (not self.info_pinned and now - self.info_t < 2.6) \
+            or (self.toast and now - self.toast[1] < 1.6)
+        self.area.queue_draw()
+        if not busy:
+            self.ticking = False
+        return bool(busy)
+
+    # ── geometry ──
+    def img_size(self):
+        s = self.pic.frames[self.frame][0]
+        w, h = s.get_width(), s.get_height()
+        return (h, w) if self.rot % 2 else (w, h)
+
+    def fit_scale(self):
+        W, H = self.area.get_width(), self.area.get_height()
+        w, h = self.img_size()
+        return min(1.0, W / w, H / h) if w and h else 1.0
+
+    def cur_scale(self):
+        if not self.pic or not self.pic.surf:
+            return 1.0
+        return self.fit_scale() if self.zoom is None else self.zoom
+
+    def clamp_pan(self, s):
+        W, H = self.area.get_width(), self.area.get_height()
+        w, h = self.img_size()
+        for k, (win, img) in enumerate(((W, w * s), (H, h * s))):
+            lim = max(0.0, (img - win) / 2)
+            self.pan[k] = max(-lim, min(lim, self.pan[k]))
+
+    def set_zoom(self, new, at=None):
+        if not self.pic or not self.pic.surf:
+            return
+        old = self.cur_scale()
+        new = max(0.02, min(64.0, new))
+        W, H = self.area.get_width(), self.area.get_height()
+        px, py = at or (W / 2, H / 2)
+        cx, cy = W / 2 + self.pan[0], H / 2 + self.pan[1]
+        k = new / old
+        self.pan = [px + (cx - px) * k - W / 2, py + (cy - py) * k - H / 2]
+        self.zoom = new
+        self.poke()
+
+    # ── drawing ──
+    def draw(self, _area, cr, W, H):
+        self.col(cr, "background")
+        cr.paint()
+        now = time.monotonic()
+        pic = self.pic
+
+        if not self.files:
+            self.draw_art(cr, W, H, EMPTY_ART, "no images here", "drop some on me, or  glance <file|dir>", "primary")
+        elif pic is None:
+            if now - self.load_started > 0.12:
+                self.text(cr, SPIN[int(now * 10) % 4], W / 2, H / 2, "primary", 18, center=True)
+        elif pic.error:
+            self.draw_art(cr, W, H, ERROR_ART, os.path.basename(pic.path), pic.error, "error")
+        else:
+            s = self.cur_scale()
+            self.clamp_pan(s)
+            surf = pic.frames[self.frame][0]
+            sw, sh = surf.get_width(), surf.get_height()
+            cr.save()
+            cr.translate(W / 2 + self.pan[0], H / 2 + self.pan[1])
+            cr.rotate(self.rot * 3.141592653589793 / 2)
+            cr.scale(s, s)
+            cr.set_source_surface(surf, -sw / 2, -sh / 2)
+            cr.get_source().set_filter(cairo.FILTER_NEAREST if s >= 3 else cairo.FILTER_GOOD)
+            cr.paint_with_alpha(min(1.0, (now - self.fade_t) / 0.22))
+            cr.restore()
+
+        if pic is not None and self.files:
+            self.draw_info(cr, W, H, now)
+        if self.toast:
+            a = 1.0 - max(0.0, (now - self.toast[1] - 1.0) / 0.6)
+            if a > 0:
+                self.pill(cr, W / 2, 28, self.toast[0], a, center=True)
+        if self.help:
+            self.draw_help(cr, W, H)
+
+    def layout(self, cr, markup, size):
+        lay = PangoCairo.create_layout(cr)
+        lay.set_font_description(Pango.FontDescription.from_string(f"{FONT} {size}"))
+        lay.set_markup(markup, -1)
+        return lay
+
+    def text(self, cr, s, x, y, key, size, center=False):
+        lay = self.layout(cr, GLib.markup_escape_text(s), size)
+        lay.set_width(int(max(100, self.area.get_width() - 48) * Pango.SCALE))
+        lay.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        w, h = lay.get_pixel_size()
+        cr.move_to(x - w / 2 if center else x, y - h / 2 if center else y)
+        self.col(cr, key)
+        PangoCairo.show_layout(cr, lay)
+
+    def rrect(self, cr, x, y, w, h):
+        r = min(float(self.theme.get("rounding") or 0), h / 2)
+        if r <= 0:
+            cr.rectangle(x, y, w, h)
+            return
+        cr.new_sub_path()
+        for cx, cy, a in ((x + w - r, y + r, -1.5708), (x + w - r, y + h - r, 0),
+                          (x + r, y + h - r, 1.5708), (x + r, y + r, 3.14159)):
+            cr.arc(cx, cy, r, a, a + 1.5708)
+        cr.close_path()
+
+    def pill(self, cr, x, y, markup, alpha, center=False, size=10):
+        lay = self.layout(cr, markup, size)
+        w, h = lay.get_pixel_size()
+        px = x - w / 2 - 12 if center else x
+        cr.push_group()
+        self.col(cr, "surface_container", 0.88)
+        self.rrect(cr, px, y, w + 24, h + 12)
+        cr.fill()
+        cr.move_to(px + 12, y + 6)
+        self.col(cr, "foreground")
+        PangoCairo.show_layout(cr, lay)
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(alpha)
+
+    def draw_info(self, cr, W, H, now):
+        if self.info_pinned:
+            a = 1.0
+        else:
+            a = 1.0 - max(0.0, (now - self.info_t - 2.0) / 0.6)
+            if a <= 0:
+                return
+        p, t = self.pic, self.theme
+        e = GLib.markup_escape_text
+        name = e(os.path.basename(p.path))
+        bits = [f"<span foreground='{t['primary']}'>{self.i + 1}</span>"
+                f"<span foreground='{t['fg_dim']}'>/{len(self.files)}</span>", name]
+        if not p.error:
+            bits.append(f"<span foreground='{t['fg_dim']}'>{p.size[0]}×{p.size[1]}</span>")
+            bits.append(f"<span foreground='{t['secondary']}'>{round(self.cur_scale() * 100)}%</span>")
+            if len(p.frames) > 1:
+                bits.append(f"<span foreground='{t['tertiary']}'>▶ {len(p.frames)}f</span>")
+        sep = f"  <span foreground='{t['fg_dim']}'>·</span>  "
+        lay = self.layout(cr, sep.join(bits), 10)
+        self.pill(cr, 16, H - lay.get_pixel_size()[1] - 28, sep.join(bits), a)
+
+    def draw_art(self, cr, W, H, art, title, sub, key):
+        lines = art.strip("\n").splitlines()
+        lay = self.layout(cr, GLib.markup_escape_text("\n".join(lines)), 11)
+        w, h = lay.get_pixel_size()
+        y = H / 2 - h / 2 - 30
+        cr.move_to(W / 2 - w / 2, y)
+        self.col(cr, key)
+        PangoCairo.show_layout(cr, lay)
+        self.text(cr, title, W / 2, y + h + 22, "foreground", 12, center=True)
+        self.text(cr, sub, W / 2, y + h + 46, "fg_dim", 10, center=True)
+
+    def draw_help(self, cr, W, H):
+        t = self.theme
+        rows = [("← →  h l", "previous / next"), ("home end", "first / last"),
+                ("scroll  + -", "zoom at cursor"), ("0  /  1", "fit  /  100 %"),
+                ("drag", "pan"), ("r  R", "rotate"), ("f  dbl-click", "fullscreen"),
+                ("i", "pin info"), ("y", "copy path"), ("q  esc", "quit")]
+        body = "\n".join(f"<span foreground='{t['primary']}'>{GLib.markup_escape_text(k):<13}</span>"
+                         f"<span foreground='{t['fg_dim']}'>{v}</span>" for k, v in rows)
+        head = f"<span foreground='{t['primary']}' weight='bold'>glance</span>\n"
+        lay = self.layout(cr, head + body, 10)
+        w, h = lay.get_pixel_size()
+        x, y = W / 2 - w / 2 - 20, H / 2 - h / 2 - 16
+        self.col(cr, "background", 0.55)
+        cr.paint()
+        self.col(cr, "surface_container", 0.96)
+        self.rrect(cr, x, y, w + 40, h + 32)
+        cr.fill()
+        self.col(cr, "primary", 0.6)
+        cr.set_line_width(1)
+        self.rrect(cr, x + 0.5, y + 0.5, w + 39, h + 31)
+        cr.stroke()
+        cr.move_to(x + 20, y + 16)
+        PangoCairo.show_layout(cr, lay)
+
+    # ── input ──
+    def poke(self):
+        self.info_t = time.monotonic()
+        self.kick()
+
+    def go(self, j):
+        if self.files:
+            j = max(0, min(len(self.files) - 1, j))
+            if j != self.i:
+                self.i = j
+                self.show_current()
+            else:
+                self.poke()
+
+    def toggle_fullscreen(self):
+        self.unfullscreen() if self.is_fullscreen() else self.fullscreen()
+
+    def on_key(self, _c, keyval, _code, state):
+        k = Gdk.keyval_name(keyval) or ""
+        if self.help and k not in ("question",):
+            self.help = False
+            self.area.queue_draw()
+            if k in ("Escape", "q"):
+                return True
+        if k in ("q",) or (k == "Escape" and not self.is_fullscreen()):
+            self.close()
+        elif k == "Escape":
+            self.unfullscreen()
+        elif k in ("Right", "l", "space", "n", "Page_Down", "j", "Down"):
+            self.go(self.i + 1)
+        elif k in ("Left", "h", "BackSpace", "p", "Page_Up", "k", "Up"):
+            self.go(self.i - 1)
+        elif k in ("Home", "g"):
+            self.go(0)
+        elif k in ("End", "G"):
+            self.go(len(self.files) - 1)
+        elif k in ("plus", "equal", "KP_Add"):
+            self.set_zoom(self.cur_scale() * 1.25)
+        elif k in ("minus", "underscore", "KP_Subtract"):
+            self.set_zoom(self.cur_scale() / 1.25)
+        elif k in ("0", "KP_0", "w"):
+            self.zoom, self.pan = None, [0.0, 0.0]
+            self.poke()
+        elif k in ("1", "KP_1"):
+            self.set_zoom(1.0)
+        elif k in ("r", "R"):
+            self.rot = (self.rot + (-1 if k == "R" else 1)) % 4
+            self.zoom, self.pan = None, [0.0, 0.0]
+            self.poke()
+        elif k in ("f", "F11"):
+            self.toggle_fullscreen()
+        elif k == "i":
+            self.info_pinned = not self.info_pinned
+            self.poke()
+        elif k == "y" and self.files:
+            self.get_clipboard().set(self.files[self.i])
+            self.toast = ("<span>copied path</span>", time.monotonic())
+            self.kick()
+        elif k == "question":
+            self.help = not self.help
+            self.area.queue_draw()
+        else:
+            return False
+        return True
+
+    def on_scroll(self, ctl, dx, dy):
+        if not dy:
+            return False
+        smooth = ctl.get_unit() == Gdk.ScrollUnit.SURFACE
+        step = 1.0015 ** (-dy * 10) if smooth else (1 / 1.15 if dy > 0 else 1.15)
+        self.set_zoom(self.cur_scale() * step, self.cursor)
+        return True
+
+    def on_pinch(self, _g, scale):
+        self.set_zoom(getattr(self, "pinch0", 1.0) * scale, self.cursor)
+
+    def on_drag_begin(self, _g, _x, _y):
+        self.drag0 = list(self.pan)
+
+    def on_drag_update(self, _g, dx, dy):
+        if self.pic and self.pic.surf:
+            self.pan = [self.drag0[0] + dx, self.drag0[1] + dy]
+            self.area.queue_draw()
+
+    def on_drop(self, _t, value, _x, _y):
+        paths = [f.get_path() for f in value.get_files() if f.get_path()]
+        files, start = collect(paths)
+        if files:
+            self.files, self.i = files, start
+            self.show_current()
+        return True
+
+
+class App(Gtk.Application):
+    def __init__(self, files, start):
+        super().__init__(application_id="io.github.glance", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.files, self.start = files, start
+
+    def do_activate(self):
+        Viewer(self, self.files, self.start).present()
+
+
+def main():
+    args = sys.argv[1:]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    files, start = collect(args)
+    return App(files, start).run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

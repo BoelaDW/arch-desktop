@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# Open inkwell in its own kitty window, or focus it if one is already open (SUPER+I).
+if hyprctl clients -j | grep -q '"class": "inkwell"'; then
+    exec hyprctl dispatch 'hl.dsp.focus({ window = "class:inkwell" })'
+fi
+exec kitty --class inkwell -o confirm_os_window_close=0 -e "$HOME/.local/bin/inkwell" "$@"

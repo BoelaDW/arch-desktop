@@ -1,0 +1,1088 @@
+#!/usr/bin/env python3
+"""
+jot - quick notes in the desktop theme (SUPER+SHIFT+N).
+
+  jot                       open your notes
+  jot buy more M4 bolts     add a line to the Inbox note without opening anything
+  echo idea | jot -         same, from stdin
+  jot --list                print every note's title
+  jot --plain               no animations
+
+Notes are plain markdown files in ~/Documents/Notes (JOT_DIR overrides); the first line is
+the title. Just start typing to search: words match anywhere, #tag filters by tag. ⏎ opens
+the picked note, or makes a new note titled with what you typed when nothing fits.
+Everything saves by itself.
+
+  list     ↑↓ pick  ⏎/tab edit  ^n new  ^p pin  ^d delete  ^u undo delete  pgup/pgdn scroll
+           esc clears the search, then quits
+  editor   esc back to the list  ^x tick/untick a checkbox  ^z undo  ^y redo
+"""
+import curses
+import datetime
+import json
+import os
+import re
+import shutil
+import sys
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K
+
+DIR = os.path.expanduser(os.environ.get("JOT_DIR", "~/Documents/Notes"))
+TRASH = os.path.join(DIR, ".trash")
+STATE = os.path.expanduser(os.environ.get("JOT_STATE", "~/.local/state/jot"))
+PINS = os.path.join(STATE, "pins.json")
+OLD_NOTES = os.path.expanduser("~/.notes")          # the old bash `notes` script's folder
+INBOX = "Inbox.md"
+SAVE_AFTER = 0.8
+TAG = re.compile(r"(?<![\w#&])#([A-Za-z][\w-]*)")
+BOX = re.compile(r"^(\s*[-*+] )\[([ xX])\]( |$)")
+PIN, SEARCH, PLUS = "", "", "+"
+
+HELP = [
+    "list",
+    "  type                 search (words anywhere, #tag for tags)",
+    "  ↑ ↓  pgup pgdn       pick a note · scroll its preview",
+    "  ⏎  tab               edit it (⏎ on “new note” creates one)",
+    "  ^n                   new note (titled with the search, if any)",
+    "  ^p                   pin / unpin (pinned stay on top)",
+    "  ^d  ^u               delete (to .trash) · undo the delete",
+    "  esc                  clear the search, then quit · ^q quit",
+    "",
+    "editor",
+    "  esc                  back to the list (saves)",
+    "  ^x                   tick / untick a checkbox, or make the line one",
+    "  ^z ^y                undo · redo",
+    "  ctrl ←/→ · ctrl ⌫    word left / right · delete word",
+    "",
+    "from a terminal",
+    "  jot some text        add a line to Inbox",
+    "",
+    f"notes live in {DIR.replace(os.path.expanduser('~'), '~')}",
+]
+
+INLINE = [
+    (re.compile(r"\*\*[^*]+\*\*|__[^_]+__"), "bold"),
+    (re.compile(r"(?<![*\w])\*[^*\s][^*]*\*(?!\*)|(?<![_\w])_[^_\s][^_]*_(?!\w)"), "italic"),
+    (re.compile(r"`[^`]+`"), "code"),
+    (re.compile(r"\[[^\]]+\]\([^)]+\)|https?://\S+"), "link"),
+    (TAG, "tag"),
+]
+
+
+# ── storage ─────────────────────────────────────────────────────────────────
+
+def title_of(text):
+    for line in text.split("\n"):
+        t = line.strip().lstrip("#").strip()
+        if t:
+            return t
+    return ""
+
+
+def slug(title):
+    s = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "", title).strip().strip(".")
+    return re.sub(r"\s+", " ", s)[:60].strip() or "untitled"
+
+
+def free_path(base, keep=None):
+    path, n = os.path.join(DIR, base + ".md"), 2
+    while os.path.exists(path) and path != keep:
+        path = os.path.join(DIR, f"{base} {n}.md")
+        n += 1
+    return path
+
+
+def write(path, text):
+    tmp = os.path.join(os.path.dirname(path), "." + os.path.basename(path) + ".jot-tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+class Note:
+    def __init__(self, path, text, mtime):
+        self.path, self.text, self.mtime = path, text, mtime
+        self.title = title_of(text) or os.path.basename(path).rsplit(".", 1)[0]
+        self.low = text.lower()
+        self.tags = {t.lower() for t in TAG.findall(text)}
+
+    @property
+    def name(self):
+        return os.path.basename(self.path)
+
+    def body_line(self):
+        seen = False
+        for line in self.text.split("\n"):
+            if not line.strip():
+                continue
+            if not seen:
+                seen = True
+                continue
+            return line.strip()
+        return ""
+
+    def hit_line(self, words):
+        for line in self.text.split("\n")[1:]:
+            low = line.lower()
+            if any(w in low for w in words):
+                return line.strip()
+        return self.body_line()
+
+    def checks(self):
+        done = total = 0
+        for line in self.text.split("\n"):
+            m = BOX.match(line)
+            if m:
+                total += 1
+                done += m.group(2) != " "
+        return done, total
+
+
+def scan():
+    out = []
+    try:
+        entries = list(os.scandir(DIR))
+    except FileNotFoundError:
+        return out
+    for e in entries:
+        if e.name.startswith(".") or not e.name.endswith((".md", ".txt")) or not e.is_file():
+            continue
+        try:
+            with open(e.path, encoding="utf-8", errors="replace") as f:
+                out.append(Note(e.path, f.read(), e.stat().st_mtime))
+        except OSError:
+            pass
+    return out
+
+
+def dir_stamp():
+    try:
+        return os.stat(DIR).st_mtime_ns
+    except OSError:
+        return 0
+
+
+def first_run():
+    """Make the folder; bring the old ~/.notes notes over once (copied, originals stay)."""
+    os.makedirs(DIR, exist_ok=True)
+    marker = os.path.join(STATE, "imported-old-notes")
+    if os.path.exists(marker) or not os.path.isdir(OLD_NOTES):
+        return 0
+    n = 0
+    for f in sorted(os.listdir(OLD_NOTES)):
+        src = os.path.join(OLD_NOTES, f)
+        if f.startswith(".") or not os.path.isfile(src):
+            continue
+        name = re.sub(r"^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d_", "", f).rsplit(".", 1)[0].replace("-", " ").replace("_", " ")
+        try:
+            with open(src, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+            dst = free_path(slug(name))
+            write(dst, f"# {name}\n\n{text.rstrip()}\n")
+            st = os.stat(src)
+            os.utime(dst, (st.st_atime, st.st_mtime))
+            n += 1
+        except OSError:
+            pass
+    os.makedirs(STATE, exist_ok=True)
+    with open(marker, "w") as fh:
+        fh.write(f"copied {n} notes from {OLD_NOTES} on {datetime.date.today()}\n")
+    return n
+
+
+def load_pins():
+    try:
+        with open(PINS) as f:
+            return set(json.load(f))
+    except (OSError, ValueError):
+        return set()
+
+
+def save_pins(pins):
+    os.makedirs(STATE, exist_ok=True)
+    write_to = PINS + ".tmp"
+    with open(write_to, "w") as f:
+        json.dump(sorted(pins), f)
+    os.replace(write_to, PINS)
+
+
+# ── quick capture from the shell ────────────────────────────────────────────
+
+def capture(text):
+    text = " ".join(text.split("\n")).strip()
+    if not text:
+        return 1
+    first_run()
+    path = os.path.join(DIR, INBOX)
+    try:
+        with open(path, encoding="utf-8") as f:
+            cur = f.read()
+    except FileNotFoundError:
+        cur = "# Inbox\n"
+    day = "## " + datetime.date.today().strftime("%a %d %b %Y")
+    if day not in cur:
+        cur = cur.rstrip("\n") + f"\n\n{day}\n"
+    cur = cur.rstrip("\n") + f"\n- {text}\n"
+    write(path, cur)
+    acc, dim, rs = "", "", ""
+    if sys.stdout.isatty() and not os.environ.get("NO_COLOR"):
+        try:
+            import theme_tui
+            v = theme_tui.read_conf()
+            rgb = lambda h: ";".join(str(int(h.lstrip("#")[i:i + 2], 16)) for i in (0, 2, 4))
+            acc = f"\033[1;38;2;{rgb(v['primary'])}m"
+            dim = f"\033[38;2;{rgb(v.get('fg_dim', v['foreground']))}m"
+            rs = "\033[0m"
+        except Exception:
+            acc, dim, rs = "\033[1;33m", "\033[2m", "\033[0m"
+    print(f"{acc}✎ jotted{rs} {text} {dim}→ Inbox{rs}")
+    return 0
+
+
+def list_notes(_args):
+    first_run()
+    pins = load_pins()
+    for n in sorted(scan(), key=lambda n: (n.name not in pins, -n.mtime)):
+        print(("* " if n.name in pins else "  ") + n.title + f"  ({K.ago(n.mtime)})")
+    return 0
+
+
+# ── the app ─────────────────────────────────────────────────────────────────
+
+def wrap(line, width):
+    if len(line) <= width:
+        return [(0, len(line))]
+    segs, s = [], 0
+    while len(line) - s > width:
+        cut = line.rfind(" ", s, s + width + 1)
+        cut = s + width if cut <= s else cut + 1
+        segs.append((s, cut))
+        s = cut
+    segs.append((s, len(line)))
+    return segs
+
+
+class App(K.Base):
+    NAME = "jot"
+    REVEAL = "glitch"          # stylebook picks (2026-11-29), same as the other menus
+    IDLE = "glitch"
+    FONT_STYLE = "round"
+    BANNER_COLOR = "mono"
+    SPINNER = "|/-\\"
+    LOADER = "blocks"
+    SELECT = "arrow"
+    CHIPS = "trailing"
+    ENTRANCE = "flash"
+    MIN = (50, 12)
+    TICK = 200
+
+    def __init__(self, scr, plain, args):
+        super().__init__(scr, plain)
+        self.imported = first_run()
+        self.pins = load_pins()
+        self.notes = scan()
+        self.stamp, self.scanned = dir_stamp(), time.time()
+        self.query = ""
+        self.sel = self.top = 0
+        self.ptop = 0                       # preview scroll
+        self.picked_at = time.time()        # when the selection last changed (preview fade-in)
+        self.trashed = []                   # [(trash path, original path)]
+        self.mode = "list"
+        self.ed = None                      # the note being edited (None = a new one, not saved yet)
+        self.lines, self.cy, self.cx, self.goal_x = [""], 0, 0, None
+        self.undo, self.redo = [], []
+        self.last_kind, self.last_edit, self.last_type = None, 0.0, 0.0
+        self.dirty, self.saved_at = False, 0.0
+        self.escroll = 0
+        self.auto_name = False
+        self._md = {}
+        self._vis = None
+
+    # ── list ─────────────────────────────────────────────────────────────
+    def refresh_notes(self, force=False):
+        st = dir_stamp()
+        if force or st != self.stamp:
+            keep = self.current().path if self.current() else None
+            self.notes, self.stamp = scan(), st
+            self._vis = None
+            self.wipe()                     # rows shift: repaint fully (curses' line-shift guesses smear)
+            if keep:
+                vis = self.visible()
+                for i, n in enumerate(vis):
+                    if n.path == keep:
+                        self.sel = i
+        self.scanned = time.time()
+
+    def visible(self):
+        if self._vis is not None and self._vis[0] == (self.query, len(self.notes), id(self.notes)):
+            return self._vis[1]
+        words = self.query.lower().split()
+        rows = []
+        for n in self.notes:
+            score, ok = 0, True
+            for w in words:
+                if w.startswith("#") and len(w) > 1:
+                    if not any(t.startswith(w[1:]) for t in n.tags):
+                        ok = False
+                        break
+                elif w not in n.low:
+                    ok = False
+                    break
+                elif w in n.title.lower():
+                    score += 1
+            if ok:
+                pinned = n.name in self.pins
+                rows.append(((-score, not pinned, -n.mtime) if words else (not pinned, -n.mtime), n))
+        rows.sort(key=lambda r: r[0])
+        vis = [n for _, n in rows]
+        self._vis = ((self.query, len(self.notes), id(self.notes)), vis)
+        return vis
+
+    def offer_new(self):
+        """The search text, if ⏎ should be able to make a note of it."""
+        q = " ".join(w for w in self.query.split() if not w.startswith("#")).strip()
+        if not q or any(n.title.lower() == q.lower() for n in self.notes):
+            return None
+        return q
+
+    def entries(self):
+        vis = list(self.visible())
+        new = self.offer_new()
+        return vis + ([new] if new else [])
+
+    def current(self):
+        ent = self.entries()
+        if not ent:
+            return None
+        e = ent[max(0, min(self.sel, len(ent) - 1))]
+        return e if isinstance(e, Note) else None
+
+    def pick(self, sel):
+        n = len(self.entries())
+        sel = max(0, min(sel, n - 1)) if n else 0
+        if sel != self.sel:
+            self.sel, self.ptop, self.picked_at = sel, 0, time.time()
+
+    def set_query(self, q):
+        self.query = q
+        self._vis = None
+        self.sel, self.ptop, self.picked_at = 0, 0, time.time()
+
+    def toggle_pin(self):
+        n = self.current()
+        if not n:
+            return
+        if n.name in self.pins:
+            self.pins.discard(n.name)
+            self.say(f"unpinned {K.fit(n.title, 30)}", "dim")
+        else:
+            self.pins.add(n.name)
+            self.say(f"{PIN} pinned {K.fit(n.title, 30)}", "primary")
+        save_pins(self.pins)
+        self._vis = None
+        for i, m in enumerate(self.visible()):
+            if m is n:
+                self.sel = i
+
+    def delete(self):
+        n = self.current()
+        if not n:
+            return
+        os.makedirs(TRASH, exist_ok=True)
+        dst = os.path.join(TRASH, time.strftime("%Y%m%d-%H%M%S ") + n.name)
+        try:
+            shutil.move(n.path, dst)
+        except OSError as ex:
+            self.say(f"couldn't delete: {ex.strerror}", "red")
+            return
+        self.trashed.append((dst, n.path))
+        if n.name in self.pins:
+            self.pins.discard(n.name)
+            save_pins(self.pins)
+        self.say(f"deleted {K.fit(n.title, 28)} · ^u brings it back", "yellow")
+        self.refresh_notes(force=True)
+        self.pick(self.sel)
+
+    def undelete(self):
+        if not self.trashed:
+            self.say("nothing to bring back", "dim")
+            return
+        src, orig = self.trashed.pop()
+        dst = orig if not os.path.exists(orig) else free_path(os.path.basename(orig)[:-3] + " restored")
+        try:
+            shutil.move(src, dst)
+        except OSError as ex:
+            self.say(f"couldn't restore: {ex.strerror}", "red")
+            return
+        self.say("restored ✓", "green")
+        self.set_query("")
+        self.refresh_notes(force=True)
+        for i, m in enumerate(self.visible()):
+            if m.path == dst:
+                self.pick(i)
+
+    # ── editor ───────────────────────────────────────────────────────────
+    def edit(self, note=None, title=None):
+        self.ed = note
+        if note:
+            self.lines = note.text.split("\n")
+            if len(self.lines) > 1 and self.lines[-1] == "":
+                self.lines.pop()
+            self.cy = len(self.lines) - 1
+            self.auto_name = note.name == slug(note.title) + ".md" or re.match(
+                re.escape(slug(note.title)) + r"( \d+)?\.md$", note.name) is not None
+        else:
+            self.lines = [f"# {title}", ""] if title else [""]
+            self.cy = len(self.lines) - 1
+            self.auto_name = True
+        self.cx = len(self.lines[self.cy])
+        self.goal_x = None
+        self.undo, self.redo = [], []
+        self.dirty, self.last_kind = False, None
+        self.escroll = max(0, len(self.lines) - 8)
+        self.mode = "edit"
+
+    def save(self):
+        if not self.dirty:
+            return True
+        text = "\n".join(self.lines).rstrip("\n") + "\n"
+        if self.ed is None:
+            if not text.strip():
+                return True                     # nothing written: no empty notes
+            path = free_path(slug(title_of(text)))
+        else:
+            path = self.ed.path
+        try:
+            write(path, text)
+        except OSError as ex:
+            self.say(f"save failed: {ex.strerror}", "red")
+            return False
+        st = os.stat(path).st_mtime
+        if self.ed is None:
+            self.ed = Note(path, text, st)
+            self.notes.append(self.ed)
+        else:
+            self.ed.__init__(path, text, st)
+        self._vis = None
+        self.dirty, self.saved_at = False, time.time()
+        return True
+
+    def leave(self):
+        """Back to the list: save, drop an emptied note, follow a changed title with the file name."""
+        self.save()
+        n = self.ed
+        self.mode = "list"
+        curses.curs_set(0)
+        if n is None:
+            self.refresh_notes(force=True)
+            return
+        if not n.text.strip():
+            try:
+                os.remove(n.path)
+            except OSError:
+                pass
+            self.say("empty note removed", "dim")
+        elif self.auto_name:
+            want = free_path(slug(n.title), keep=n.path)
+            if want != n.path:
+                try:
+                    os.rename(n.path, want)
+                    if n.name in self.pins:
+                        self.pins.discard(n.name)
+                        self.pins.add(os.path.basename(want))
+                        save_pins(self.pins)
+                except OSError:
+                    want = n.path
+            n.path = want
+        self.set_query("")
+        self.refresh_notes(force=True)
+        for i, m in enumerate(self.visible()):
+            if m.path == n.path:
+                self.sel = i
+
+    def snap(self, kind):
+        now = time.time()
+        if kind != self.last_kind or now - self.last_edit > 1.0:
+            self.undo.append((list(self.lines), self.cy, self.cx))
+            if len(self.undo) > 400:
+                self.undo.pop(0)
+            self.redo.clear()
+        self.last_kind, self.last_edit = kind, now
+        self.dirty = True
+
+    def restore(self, src, dst):
+        if not src:
+            self.say("nothing to " + ("undo" if src is self.undo else "redo"), "dim")
+            return
+        dst.append((list(self.lines), self.cy, self.cx))
+        self.lines, self.cy, self.cx = src.pop()
+        self.dirty, self.last_kind, self.last_edit = True, None, time.time()
+
+    def insert(self, text):
+        self.snap("type")
+        ln = self.lines[self.cy]
+        self.lines[self.cy] = ln[:self.cx] + text + ln[self.cx:]
+        self.cx += len(text)
+        self.goal_x = None
+        self.last_type = time.time()
+
+    def newline(self):
+        self.snap("newline")
+        ln = self.lines[self.cy]
+        m = re.match(r"^(\s*(?:[-*+] \[[ xX]\] |[-*+] |\d+[.)] |> ))", ln)
+        carry = ""
+        if m and self.cx >= len(m.group(1)):
+            if ln.strip() == m.group(1).strip():          # empty item ends the list
+                self.lines[self.cy] = ""
+                self.cx = 0
+                return
+            carry = re.sub(r"\[[xX]\]", "[ ]", m.group(1))
+            nm = re.match(r"^(\s*)(\d+)([.)] )", carry)
+            if nm:
+                carry = f"{nm.group(1)}{int(nm.group(2)) + 1}{nm.group(3)}"
+        self.lines[self.cy] = ln[:self.cx]
+        self.lines.insert(self.cy + 1, carry + ln[self.cx:])
+        self.cy += 1
+        self.cx = len(carry)
+        self.goal_x = None
+        self.last_type = time.time()
+
+    def backspace(self):
+        if self.cx > 0:
+            self.snap("delete")
+            ln = self.lines[self.cy]
+            self.lines[self.cy] = ln[:self.cx - 1] + ln[self.cx:]
+            self.cx -= 1
+        elif self.cy > 0:
+            self.snap("delete")
+            prev = self.lines[self.cy - 1]
+            self.lines[self.cy - 1] = prev + self.lines.pop(self.cy)
+            self.cy -= 1
+            self.cx = len(prev)
+        self.goal_x = None
+        self.last_type = time.time()
+
+    def delete_char(self):
+        ln = self.lines[self.cy]
+        if self.cx < len(ln):
+            self.snap("delete")
+            self.lines[self.cy] = ln[:self.cx] + ln[self.cx + 1:]
+        elif self.cy < len(self.lines) - 1:
+            self.snap("delete")
+            self.lines[self.cy] = ln + self.lines.pop(self.cy + 1)
+
+    def word_left(self):
+        if self.cx == 0:
+            if self.cy > 0:
+                self.cy -= 1
+                self.cx = len(self.lines[self.cy])
+            return
+        ln, i = self.lines[self.cy], self.cx
+        while i > 0 and not ln[i - 1].isalnum():
+            i -= 1
+        while i > 0 and ln[i - 1].isalnum():
+            i -= 1
+        self.cx = i
+
+    def word_right(self):
+        ln = self.lines[self.cy]
+        if self.cx >= len(ln):
+            if self.cy < len(self.lines) - 1:
+                self.cy, self.cx = self.cy + 1, 0
+            return
+        i = self.cx
+        while i < len(ln) and not ln[i].isalnum():
+            i += 1
+        while i < len(ln) and ln[i].isalnum():
+            i += 1
+        self.cx = i
+
+    def delete_word(self):
+        start, line = self.cx, self.cy
+        if start == 0:
+            self.backspace()
+            return
+        self.word_left()
+        if self.cy == line and self.cx < start:
+            self.snap("delete")
+            ln = self.lines[self.cy]
+            self.lines[self.cy] = ln[:self.cx] + ln[start:]
+
+    def tick(self):
+        """^x: tick/untick the checkbox on this line, or turn the line into one."""
+        self.snap("tick")
+        ln = self.lines[self.cy]
+        m = BOX.match(ln)
+        if m:
+            mark = " " if m.group(2) != " " else "x"
+            self.lines[self.cy] = ln[:m.start(2)] + mark + ln[m.end(2):]
+            self.last_kind = None
+            return
+        lm = re.match(r"^(\s*)[-*+] ", ln)
+        if lm:
+            new = lm.group(0) + "[ ] " + ln[lm.end():]
+        else:
+            ind = re.match(r"^\s*", ln).group(0)
+            new = ind + "- [ ] " + ln[len(ind):]
+        self.cx += len(new) - len(ln)
+        self.lines[self.cy] = new
+        self.last_kind = None
+
+    # ── layout ───────────────────────────────────────────────────────────
+    def panes(self, W):
+        """(list x, list w, note x, note w); a w of 0 hides that pane."""
+        if W >= 90:
+            lw = max(32, min(46, int(W * 0.36)))
+            return 0, lw, lw + 1, W - lw - 1
+        if self.mode == "edit":
+            return 0, 0, 0, W
+        return 0, W, 0, 0
+
+    def layout(self, lines, w, cursor=True):
+        rows, cur = [], (0, 0)
+        for li, ln in enumerate(lines):
+            segs = wrap(ln, w)
+            for si, (s, e) in enumerate(segs):
+                if cursor and li == self.cy and (s <= self.cx < e or (si == len(segs) - 1 and self.cx >= s)):
+                    cur = (len(rows), self.cx - s)
+                rows.append((li, s, e))
+        return rows, cur
+
+    def vmove(self, d, rows, cur):
+        vr = max(0, min(len(rows) - 1, cur[0] + d))
+        if self.goal_x is None:
+            self.goal_x = cur[1]
+        li, s, e = rows[vr]
+        last = vr + 1 >= len(rows) or rows[vr + 1][0] != li
+        self.cy, self.cx = li, min(s + self.goal_x, e if last else max(s, e - 1))
+
+    # ── markdown colouring ───────────────────────────────────────────────
+    def md(self, ln, first):
+        key = (ln, first)
+        hit = self._md.get(key)
+        if hit is not None:
+            return hit
+        base = self.C["fg"]
+        attrs = [base] * len(ln)
+        m = re.match(r"^(#{1,6}) ", ln)
+        bm = BOX.match(ln)
+        if m or first:
+            lvl = len(m.group(1)) if m else 1
+            role = ["primary", "secondary", "tertiary"][min(2, lvl - 1)]
+            attrs = [self.C[role] | curses.A_BOLD] * len(ln)
+            for i in range(len(m.group(1)) + 1 if m else 0):
+                attrs[i] = self.C["dim"]
+        elif bm and bm.group(2) != " ":            # done: the whole item fades
+            attrs = [self.C["dim"]] * len(ln)
+            for i in range(bm.start(2) - 1, bm.end(2) + 1):
+                attrs[i] = self.C["green"] | curses.A_BOLD
+        elif ln.startswith(">"):
+            attrs = [self.C["variant"] | curses.A_ITALIC] * len(ln)
+            attrs[0] = self.C["tertiary"] | curses.A_BOLD
+        else:
+            lm = re.match(r"^(\s*)([-*+]|\d+[.)])( )", ln)
+            if lm:
+                for i in range(lm.start(2), lm.end(2)):
+                    attrs[i] = self.C["primary"] | curses.A_BOLD
+            if bm:
+                for i in range(bm.start(2) - 1, bm.end(2) + 1):
+                    attrs[i] = self.C["primary"] | curses.A_BOLD
+            for rx, kind in INLINE:
+                for mm in rx.finditer(ln):
+                    for i in range(mm.start(), mm.end()):
+                        if kind == "bold":
+                            attrs[i] |= curses.A_BOLD
+                        elif kind == "italic":
+                            attrs[i] |= curses.A_ITALIC
+                        elif kind == "code":
+                            attrs[i] = self.C["green"]
+                        elif kind == "tag":
+                            attrs[i] = self.C["tertiary"] | curses.A_BOLD
+                        else:
+                            attrs[i] = self.C["secondary"] | curses.A_UNDERLINE
+                    if kind in ("bold", "italic", "code"):
+                        mk = 2 if kind == "bold" else 1
+                        for i in list(range(mm.start(), mm.start() + mk)) + list(range(mm.end() - mk, mm.end())):
+                            attrs[i] = self.C["dim"]
+        if len(self._md) > 4000:
+            self._md.clear()
+        self._md[key] = attrs
+        return attrs
+
+    def on_retheme(self):
+        self._md.clear()
+
+    # ── drawing ──────────────────────────────────────────────────────────
+    def draw(self):
+        fr = self.frame()
+        if not fr:
+            return
+        H, W = fr
+        now = time.time()
+        lx, lw, nx, nw = self.panes(W)
+        if lw:
+            self.draw_list(H, lx, lw, now)
+        if lw and nw:
+            for y in range(0, H - 2):
+                self.put(y, nx - 1, "│", self.C["dim"])
+        cursor = None
+        if nw:
+            cursor = self.draw_note(H, nx, nw, now)
+        self.draw_footer(H, W, now)
+        self.show()
+        if cursor and not self._modal:
+            curses.curs_set(1)
+            try:
+                self.scr.move(*cursor)
+            except curses.error:
+                pass
+            self.scr.refresh()
+        else:
+            curses.curs_set(0)
+
+    def draw_list(self, H, x0, w, now):
+        self.banner(0, x0 + 2)
+        count = f"{len(self.notes)} note{'s' if len(self.notes) != 1 else ''}"
+        self.put(1, x0 + w - len(count) - 2, count, self.C["dim"])
+        # search line
+        active = self.mode == "list"
+        y = 4
+        self.put(y, x0 + 2, SEARCH, (self.C["primary"] | curses.A_BOLD) if active else self.C["dim"])
+        if self.query:
+            q = self.query
+            room = w - 7
+            shown = q[-room:] if K.swidth(q) > room else q
+            xx = x0 + 4
+            for word in re.split(r"(\s+)", shown):
+                a = (self.C["tertiary"] | curses.A_BOLD) if word.startswith("#") else (self.C["fg"] | curses.A_BOLD)
+                self.put(y, xx, word, a)
+                xx += K.swidth(word)
+            if active and (self.plain or int(now * 2) % 2):
+                self.put(y, xx, "▏", self.C["primary"])
+        else:
+            self.put(y, x0 + 4, K.fit("type to search · ⏎ makes a new note", w - 6),
+                     self.C["dim"] | curses.A_ITALIC)
+        self.put(y + 1, x0 + 1, "─" * (w - 2), self.C["dim"])
+        # rows: two lines each (title, then when + a peek at the text)
+        ent = self.entries()
+        top, bottom = y + 2, H - 3
+        per = max(1, (bottom - top) // 2)
+        self.sel, self.top = self.clamp(self.sel, self.top, len(ent), per)
+        words = [w_ for w_ in self.query.lower().split() if not w_.startswith("#")]
+        if not ent and not self.query:
+            self.put(top + 1, x0 + 3, "no notes yet", self.C["dim"])
+        for i, e in enumerate(ent[self.top:self.top + per]):
+            ry = top + i * 2
+            on = self.top + i == self.sel
+            if not self.rowin(i, since=self.picked_at if self.query else None):
+                continue
+            self.rowfill(ry, x0 + 1, w - 2, on)
+            self.rowfill(ry + 1, x0 + 1, w - 2, on)
+            self.rowmark(ry, x0 + 1, on)
+            if isinstance(e, str):
+                self.put(ry, x0 + 3, PLUS + " ", self.rowattr(self.C["green"] | curses.A_BOLD, on))
+                self.put(ry, x0 + 5, K.fit(f"new note “{e}”", w - 7),
+                         self.rowattr(self.C["green"] | curses.A_BOLD, on))
+                self.put(ry + 1, x0 + 5, "⏎ to start writing", self.rowattr(self.C["dim"], on))
+                continue
+            pinned = e.name in self.pins
+            tx = x0 + 3
+            if pinned:
+                self.put(ry, tx, PIN, self.rowattr(self.C["primary"] | curses.A_BOLD, on))
+                tx += 2
+            right = ""
+            done, total = e.checks()
+            if total:
+                right = f"{done}/{total}"
+            room = w - (tx - x0) - len(right) - 3
+            self.put(ry, tx, K.fit(e.title, room),
+                     self.rowattr(self.C["fg"] | (curses.A_BOLD if on else 0), on))
+            if right:
+                col = self.C["green"] if done == total else self.C["dim"]
+                self.put(ry, x0 + w - len(right) - 2, right, self.rowattr(col, on))
+            when = K.ago(e.mtime).replace(" ago", "").replace("days", "d").replace(" min", "m").replace(" h", "h")
+            peek = e.hit_line(words) if words else e.body_line()
+            peek = peek.lstrip("#-*> ").strip()
+            self.put(ry + 1, x0 + 5, when, self.rowattr(self.C["secondary"], on))
+            self.put(ry + 1, x0 + 6 + len(when), K.fit(peek, w - 9 - len(when)), self.rowattr(self.C["dim"], on))
+        if len(ent) > per:
+            pos = int(self.top / max(1, len(ent) - per) * (bottom - top - 1))
+            self.put(top + pos, x0 + w - 1, "┃", self.C["dim"])
+
+    def draw_note(self, H, x0, w, now):
+        """The right pane: an editor while editing, else a preview. Returns the cursor (y, x) or None."""
+        pad = 3 if w > 50 else 1
+        tw = max(10, w - pad * 2)
+        top, bottom = 1, H - 3
+        view = bottom - top
+        editing = self.mode == "edit"
+        if editing:
+            lines = self.lines
+        else:
+            n = self.current()
+            if n is None:
+                self.empty_state(H, x0, w, now)
+                return None
+            lines = n.text.rstrip("\n").split("\n")
+        rows, cur = self.layout(lines, tw, cursor=editing)
+        if editing:
+            margin = min(3, view // 4)
+            if cur[0] < self.escroll + margin:
+                self.escroll = max(0, cur[0] - margin)
+            elif cur[0] >= self.escroll + view - margin:
+                self.escroll = cur[0] - view + margin + 1
+            first = self.escroll
+        else:
+            self.ptop = max(0, min(self.ptop, max(0, len(rows) - view)))
+            first = self.ptop
+        fade = not editing and not self.plain and now - self.picked_at < 0.14
+        title_li = next((i for i, l in enumerate(lines) if l.strip()), 0)
+        for r in range(view):
+            vr = first + r
+            if vr >= len(rows):
+                break
+            li, s, e = rows[vr]
+            ln = lines[li]
+            attrs = self.md(ln, li == title_li and not ln.startswith("#"))
+            x = x0 + pad
+            for c in range(s, e):
+                self.put(top + r, x, ln[c], self.C["dim"] if fade else attrs[c])
+                x += 1
+        if editing and len(lines) == 1 and not lines[0]:
+            self.put(top, x0 + pad, "first line is the title…", self.C["dim"] | curses.A_ITALIC)
+        if len(rows) > view:
+            pos = int(first / max(1, len(rows) - view) * (view - 1))
+            self.put(top + pos, x0 + w - 1, "┃", self.C["dim"])
+        if editing:
+            cy = top + cur[0] - first
+            if top <= cy < bottom:
+                return cy, x0 + pad + cur[1]
+        return None
+
+    def empty_state(self, H, x0, w, now):
+        """A little notepad that writes itself."""
+        art = ["┌──────────────┐", "│              │", "│              │", "│              │",
+               "│              │", "└──────────────┘"]
+        lens = [12, 8, 11, 5]
+        y = max(1, (H - 2) // 2 - 5)
+        cx = x0 + (w - 16) // 2
+        for i, a in enumerate(art):
+            self.put(y + i, cx, a, self.C["dim"])
+        t = 99 if self.plain else (now - self._born) % 6
+        for i, n in enumerate(lens):
+            got = max(0, min(n, int((t - i * 0.5) * 18)))
+            self.put(y + 1 + i, cx + 2, "─" * got, self.C["primary"])
+            if 0 < got < n:
+                self.put(y + 1 + i, cx + 2 + got, "✎", self.C["fg"] | curses.A_BOLD)
+        msg = "nothing matches" if self.query else "nothing here yet"
+        self.center(y + 7, msg, self.C["fg"] | curses.A_BOLD, x0, w)
+        hint = "⏎ makes it a new note" if self.offer_new() else "type a title and press ⏎"
+        self.center(y + 8, hint, self.C["dim"], x0, w)
+
+    def draw_footer(self, H, W, now):
+        if self.mode == "edit":
+            keys = [("esc", "back"), ("^x", "checkbox"), ("^z", "undo"), ("^y", "redo"), ("F1", "keys")]
+        else:
+            keys = [("⏎", "edit"), ("^n", "new"), ("^p", "pin"), ("^d", "delete"), ("esc", "clear" if self.query else "quit"),
+                    ("F1", "keys")]
+        self.footer(keys, H, W)
+        # right side of the rule: what the note pane shows
+        n = self.ed if self.mode == "edit" else self.current()
+        bits = []
+        if self.mode == "edit":
+            words = sum(len(l.split()) for l in self.lines)
+            bits.append(f"{words} word{'s' if words != 1 else ''}")
+            age = now - self.saved_at
+            if self.dirty:
+                bits.append("● editing")
+            elif self.saved_at and age < 2.5:
+                bits.append("✓ saved")
+        elif n:
+            bits.append(f"edited {K.ago(n.mtime)}")
+            if n.tags:
+                bits.append(" ".join("#" + t for t in sorted(n.tags)[:4]))
+        right = " · ".join(bits)
+        if right:
+            a = self.C["dim"]
+            if "✓ saved" in right and now - self.saved_at < 0.6:
+                a = self.C["green"] | curses.A_BOLD
+            elif "✓ saved" in right:
+                a = self.C["green"]
+            self.put(H - 2, W - K.swidth(right) - 3, f" {right} ", a)
+
+    # ── input ────────────────────────────────────────────────────────────
+    def handle_list(self, ch):
+        if ch in ("\x11", "\x03"):
+            return False
+        if ch == "\x1b":
+            if self.query:
+                self.set_query("")
+                return True
+            return False
+        if ch == curses.KEY_UP:
+            self.pick(self.sel - 1)
+        elif ch == curses.KEY_DOWN:
+            self.pick(self.sel + 1)
+        elif ch == curses.KEY_HOME:
+            self.pick(0)
+        elif ch == curses.KEY_END:
+            self.pick(len(self.entries()) - 1)
+        elif ch == curses.KEY_PPAGE:
+            self.ptop = max(0, self.ptop - 10)
+        elif ch == curses.KEY_NPAGE:
+            self.ptop += 10
+        elif ch in ("\n", "\r", curses.KEY_ENTER, "\t", curses.KEY_RIGHT):
+            ent = self.entries()
+            if not ent:
+                if ch in ("\n", "\r", curses.KEY_ENTER):
+                    self.edit(None)
+                return True
+            e = ent[self.sel]
+            if isinstance(e, str):
+                self.edit(None, title=e)
+                self.dirty = True                     # the title alone is worth keeping
+                self.save()
+            else:
+                self.edit(e)
+        elif ch == "\x0e":                            # ^n
+            t = self.offer_new()
+            self.edit(None, title=t)
+            if t:
+                self.dirty = True
+                self.save()
+        elif ch == "\x10":                            # ^p
+            self.toggle_pin()
+        elif ch == "\x04":                            # ^d
+            self.delete()
+        elif ch == "\x15":                            # ^u
+            self.undelete()
+        elif ch == "\x17":                            # ^w: clear the search
+            self.set_query("")
+        elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+            self.set_query(self.query[:-1])
+        elif ch == curses.KEY_F1:
+            self.pager("jot · keys", HELP)
+        elif isinstance(ch, str) and ch.isprintable():
+            self.set_query(self.query + ch)
+        return True
+
+    def handle_edit(self, ch):
+        if ch in ("\x11", "\x03"):
+            self.leave()
+            return False
+        if ch == "\x1b":
+            self.leave()
+            return True
+        rows = cur = None
+        if ch in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
+            W = self.scr.getmaxyx()[1]
+            _, _, _, nw = self.panes(W)
+            pad = 3 if nw > 50 else 1
+            rows, cur = self.layout(self.lines, max(10, nw - pad * 2))
+        name = curses.keyname(ch).decode() if isinstance(ch, int) else ""
+        H = self.scr.getmaxyx()[0]
+        if ch == curses.KEY_UP:
+            self.vmove(-1, rows, cur)
+        elif ch == curses.KEY_DOWN:
+            self.vmove(1, rows, cur)
+        elif ch == curses.KEY_PPAGE:
+            self.vmove(-(H - 6), rows, cur)
+        elif ch == curses.KEY_NPAGE:
+            self.vmove(H - 6, rows, cur)
+        elif ch == curses.KEY_LEFT:
+            if self.cx > 0:
+                self.cx -= 1
+            elif self.cy > 0:
+                self.cy -= 1
+                self.cx = len(self.lines[self.cy])
+            self.goal_x = None
+        elif ch == curses.KEY_RIGHT:
+            if self.cx < len(self.lines[self.cy]):
+                self.cx += 1
+            elif self.cy < len(self.lines) - 1:
+                self.cy, self.cx = self.cy + 1, 0
+            self.goal_x = None
+        elif name.startswith("kLFT"):
+            self.word_left()
+            self.goal_x = None
+        elif name.startswith("kRIT"):
+            self.word_right()
+            self.goal_x = None
+        elif ch in (curses.KEY_HOME, "\x01"):
+            self.cx, self.goal_x = 0, None
+        elif ch in (curses.KEY_END, "\x05"):
+            self.cx, self.goal_x = len(self.lines[self.cy]), None
+        elif ch in ("\n", "\r", curses.KEY_ENTER):
+            self.newline()
+        elif ch in ("\x7f", curses.KEY_BACKSPACE):
+            self.backspace()
+        elif ch == "\x08":                            # ctrl-backspace (kitty)
+            self.delete_word()
+        elif ch == curses.KEY_DC:
+            self.delete_char()
+        elif ch == "\t":
+            self.insert("  ")
+        elif ch == "\x18":                            # ^x
+            self.tick()
+        elif ch == "\x1a":
+            self.restore(self.undo, self.redo)
+        elif ch == "\x19":
+            self.restore(self.redo, self.undo)
+        elif ch == "\x13":                            # ^s (it saves anyway)
+            self.save()
+            self.saved_at = time.time()
+        elif ch == curses.KEY_F1:
+            curses.curs_set(0)
+            self.pager("jot · keys", HELP)
+        elif isinstance(ch, str) and ch.isprintable():
+            self.insert(ch)
+        return True
+
+    def handle(self, ch):
+        return self.handle_edit(ch) if self.mode == "edit" else self.handle_list(ch)
+
+    def run(self):
+        self.intro(text="opening your notes…", minimum=0.6)
+        self.wipe()
+        if self.imported:
+            self.say(f"brought over {self.imported} note{'s' if self.imported != 1 else ''} from ~/.notes", "green")
+        while True:
+            self.draw()
+            now = time.time()
+            busy = (now - self.saved_at < 2.5 or now - self.picked_at < 0.6
+                    or (not self.notes and not self.plain))
+            self.scr.timeout(40 if busy and not self.plain else self.TICK)
+            ch = self.key()
+            if ch is None:
+                if self.mode == "edit" and self.dirty and time.time() - self.last_edit > SAVE_AFTER:
+                    self.save()
+                elif self.mode == "list" and time.time() - self.scanned > 2:
+                    self.refresh_notes()          # notes changed on disk (jot from a shell, sync…)
+                continue
+            if ch == curses.KEY_RESIZE:
+                self.wipe()
+                continue
+            if not self.handle(ch):
+                return None
+            self.scr.timeout(0)                   # drain fast typing / pastes before redrawing
+            while True:
+                nxt = self.key()
+                if nxt is None:
+                    break
+                if not self.handle(nxt):
+                    return None
+
+
+def extra_args(ap):
+    ap.add_argument("text", nargs="*", help="add this line to the Inbox note (- reads stdin)")
+
+
+if __name__ == "__main__":
+    argv = sys.argv[1:]
+    words = [a for a in argv if not a.startswith("--")] if argv[:1] != ["--"] else argv[1:]
+    if words:
+        text = sys.stdin.read() if words == ["-"] else " ".join(words)
+        sys.exit(capture(text))
+    sys.exit(K.main(App, "Quick notes in the desktop theme.", list_fn=list_notes, extra_args=extra_args))

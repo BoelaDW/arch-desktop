@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Open one of my menu TUIs in a floating kitty window (class floating-<name>), or focus it if it's already open.
+# usage: tui-float <name> [args...]   e.g. tui-float lightsout
+name="${1:?usage: tui-float <name> [args]}"; shift
+class="floating-$name"
+if hyprctl clients -j | grep -q "\"class\": \"$class\""; then
+  exec hyprctl dispatch "hl.dsp.focus({ window = \"class:$class\" })"
+fi
+export PATH="$HOME/.local/bin:$PATH"
+exec kitty --class "$class" -o confirm_os_window_close=0 -e "$HOME/.local/bin/$name" "$@"

@@ -4,5 +4,5 @@ if hyprctl clients -j | grep -q '"class": "floating-liftoff"'; then
   exec pkill -f 'kitty --class floating-liftoff'
 fi
 export PATH="$HOME/.local/bin:$PATH"
-exec kitty --class floating-liftoff -o confirm_os_window_close=0 -o window_padding_width=10 -o font_size=15 \
+exec kitty --class floating-liftoff -o confirm_os_window_close=0 -o window_padding_width=10 -o font_size=12 \
   -e "$HOME/.local/bin/liftoff"

@@ -1,0 +1,1168 @@
+#!/usr/bin/env python3
+"""
+press - print documents: browse, preview, set options, print, watch the queue.
+
+  press                 the print TUI (SUPER+SHIFT+P opens it floating via tui-float)
+  press FILE...         open with those files already marked
+  press --now FILE...   print straight away with the saved options (no TUI)
+  press --list          printers, ink levels and the queue as plain text
+  press --plain         no animations
+
+Files: ↑↓ move · ⏎ open folder / go to options · space mark · / filter · a all files
+       . hidden files · ~ home · [ ] flip preview pages · p print · w queue
+Options: ↑↓ pick · ←→ change · ⏎ type a value (copies, pages) · r reset
+Queue: x cancel job · X cancel all · e resume a paused printer
+
+PDFs, plain text (code, markdown, logs…) and pictures print through CUPS directly.
+Word/ODT/RTF files are converted with LibreOffice first when it is installed.
+"""
+import concurrent.futures as cf
+import curses
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K
+
+STATE = os.path.expanduser("~/.local/state/press/state.json")
+CACHE = os.path.expanduser("~/.cache/press")
+DRY = bool(os.environ.get("PRESS_DRY"))          # print the lp command instead of running it
+
+# ── file kinds ──────────────────────────────────────────────────────────────
+IMAGE = {"png", "jpg", "jpeg", "gif", "tif", "tiff", "bmp", "pnm", "ppm", "pgm", "pbm"}
+OFFICE = {"doc", "docx", "odt", "rtf", "xls", "xlsx", "ods", "ppt", "pptx", "odp"}
+TEXT = {"txt", "text", "md", "markdown", "rst", "log", "csv", "tsv", "json", "yaml", "yml",
+        "toml", "ini", "conf", "cfg", "py", "sh", "bash", "lua", "c", "h", "cpp", "hpp",
+        "js", "ts", "html", "css", "rs", "go", "java", "xml", "sql", "tex", "gcode", "nc"}
+ICON = {"dir": "", "pdf": "", "image": "", "text": "",
+        "office": "", "ps": "", None: ""}
+KIND_NAME = {"pdf": "PDF", "image": "picture", "text": "text", "office": "office document",
+             "ps": "PostScript"}
+SOFFICE = shutil.which("soffice") or shutil.which("libreoffice")
+
+
+def kind_of(path):
+    base = os.path.basename(path).lstrip(".")
+    ext = base.rsplit(".", 1)[-1].lower() if "." in base else ""
+    if ext == "pdf":
+        return "pdf"
+    if ext in ("ps", "eps"):
+        return "ps"
+    if ext in IMAGE:
+        return "image"
+    if ext in OFFICE:
+        return "office"
+    if ext in TEXT:
+        return "text"
+    if ext == "" or len(ext) > 6:       # no extension: sniff for plain text
+        try:
+            with open(path, "rb") as f:
+                head = f.read(2048)
+        except OSError:
+            return None
+        if head and b"\0" not in head:
+            try:
+                head.decode("utf-8")
+                return "text"
+            except UnicodeDecodeError:
+                return None
+    return None
+
+
+def printable(kind):
+    return kind in ("pdf", "ps", "image", "text") or (kind == "office" and SOFFICE)
+
+
+def human(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+        n /= 1024
+
+
+class Entry:
+    __slots__ = ("name", "path", "is_dir", "kind", "size", "mtime")
+
+    def __init__(self, path, name=None):
+        self.path = path
+        self.name = name or os.path.basename(path)
+        try:
+            st = os.stat(path)
+        except OSError:
+            st = None
+        self.is_dir = os.path.isdir(path)
+        self.size = st.st_size if st else 0
+        self.mtime = st.st_mtime if st else 0
+        self.kind = "dir" if self.is_dir else kind_of(path)
+
+    @property
+    def key(self):
+        return (self.path, self.mtime)
+
+
+# ── CUPS ────────────────────────────────────────────────────────────────────
+def run(cmd, timeout=6):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", str(e)
+
+
+def printers():
+    """[(queue, description)], default queue."""
+    _, out, _ = run(["lpstat", "-l", "-p"])
+    found, cur = [], None
+    for line in out.splitlines():
+        m = re.match(r"printer (\S+)", line)
+        if m:
+            cur = m.group(1)
+            found.append([cur, cur.replace("_", " ")])
+        m = re.match(r"\s+Description: (.+)", line)
+        if m and found:
+            found[-1][1] = m.group(1).strip()
+    _, out, _ = run(["lpstat", "-d"])
+    m = re.search(r"destination: (\S+)", out)
+    return [tuple(p) for p in found], (m.group(1) if m else (found[0][0] if found else None))
+
+
+def ppd_options(queue):
+    """{name: (choices, default)} from lpoptions -l."""
+    _, out, _ = run(["lpoptions", "-p", queue, "-l"])
+    opts = {}
+    for line in out.splitlines():
+        m = re.match(r"([^/:]+)/[^:]*:\s*(.*)", line)
+        if not m:
+            continue
+        choices, default = [], None
+        for c in m.group(2).split():
+            if c.startswith("*"):
+                c = c[1:]
+                default = c
+            choices.append(c)
+        opts[m.group(1)] = (choices, default or (choices[0] if choices else None))
+    return opts
+
+
+REASONS = {
+    "marker-supply-low": "ink low", "marker-supply-empty": "out of ink",
+    "media-empty": "out of paper", "media-needed": "load paper", "media-jam": "paper jam",
+    "door-open": "door open", "cover-open": "cover open", "offline": "offline",
+    "connecting-to-device": "can't reach the printer", "paused": "paused",
+    "toner-low": "toner low", "input-tray-missing": "tray missing",
+}
+
+
+def status(queue):
+    """Printer state, reasons, ink markers, jobs waiting and recently done."""
+    s = {"queue": queue, "state": "?", "reasons": [], "ink": [], "jobs": [], "done": [],
+         "enabled": True, "t": time.time()}
+    if not queue:
+        return s
+    _, out, _ = run(["ipptool", "-tv", f"ipp://localhost/printers/{queue}",
+                     "get-printer-attributes.test"], timeout=8)
+    attrs = {}
+    for line in out.splitlines():
+        m = re.match(r"\s+([a-z-]+) \([^)]*\) = (.*)", line)
+        if m:
+            attrs[m.group(1)] = m.group(2).strip()
+    s["state"] = attrs.get("printer-state", "?")
+    for r in attrs.get("printer-state-reasons", "none").split(","):
+        r = re.sub(r"-(report|warning|error)$", "", r.strip())
+        if r and r != "none":
+            s["reasons"].append(REASONS.get(r, r.replace("-", " ")))
+    names = [n for n in attrs.get("marker-names", "").split(",") if n]
+    levels = attrs.get("marker-levels", "").split(",")
+    colours = attrs.get("marker-colors", "").split(",")
+    for i, n in enumerate(names):
+        try:
+            lv = int(levels[i])
+        except (IndexError, ValueError):
+            lv = -1
+        s["ink"].append((n.replace(" cartridge", "").replace("tri-color", "colour"),
+                         lv, colours[i] if i < len(colours) else ""))
+    _, out, _ = run(["lpstat", "-p", queue])
+    s["enabled"] = "disabled" not in out
+    _, out, _ = run(["lpq", "-P", queue])
+    for line in out.splitlines():
+        m = re.match(r"^(\S+)\s+(\S+)\s+(\d+)\s+(.+?)\s+(\d+) bytes$", line)
+        if m:
+            s["jobs"].append({"rank": m.group(1), "owner": m.group(2), "id": int(m.group(3)),
+                              "name": m.group(4).strip(), "size": int(m.group(5))})
+    _, out, _ = run(["lpstat", "-W", "completed", "-o", queue])
+    for line in out.splitlines():
+        m = re.match(r"^\S+-(\d+)\s+(\S+)\s+(\d+)\s+(.+)$", line)
+        if m:
+            s["done"].append({"id": int(m.group(1)), "size": int(m.group(3)), "when": m.group(4).strip()})
+    s["done"].sort(key=lambda j: -j["id"])
+    s["done"] = s["done"][:6]
+    return s
+
+
+# ── print options ───────────────────────────────────────────────────────────
+SIDES = [("one-sided", "single-sided"), ("two-sided-long-edge", "double · flip on long edge"),
+         ("two-sided-short-edge", "double · flip on short edge")]
+COLOUR = [("color", "colour"), ("monochrome", "black & white")]
+UP = [(1, "1 page per sheet"), (2, "2 per sheet"), (4, "4 per sheet"), (6, "6 per sheet"),
+      (9, "9 per sheet")]
+ORIENT = [("auto", "automatic"), ("portrait", "portrait"), ("landscape", "landscape")]
+SCALE = [("fit", "fit to page"), ("none", "actual size")]
+HEADER = [(False, "plain"), (True, "filename + page numbers")]
+QUALITY_NAMES = {"Draft": "draft (saves ink)", "Normal": "normal", "High": "best"}
+
+DEFAULTS = {"copies": 1, "pages": "all", "sides": "one-sided", "colour": "color", "up": 1,
+            "orient": "auto", "scale": "fit", "header": False}
+
+RANGE_RE = re.compile(r"^\d+(-\d+)?(,\d+(-\d+)?)*$")
+
+
+def count_range(spec, total):
+    """How many pages a range like 1-3,7 selects (None when the total is unknown)."""
+    if spec == "all":
+        return total
+    n = 0
+    for part in spec.split(","):
+        a, _, b = part.partition("-")
+        a = int(a)
+        b = int(b) if b else a
+        if total:
+            a, b = max(1, a), min(b, total)
+        n += max(0, b - a + 1)
+    return n
+
+
+def lp_command(queue, path, title, o, ppd, kind):
+    cmd = ["lp", "-d", queue, "-n", str(o["copies"]), "-t", title]
+    if o["pages"] != "all":
+        cmd += ["-P", o["pages"]]
+    cmd += ["-o", f"sides={o['sides']}"]
+    cmd += ["-o", f"print-color-mode={o['colour']}"]
+    if "ColorModel" in ppd:
+        want = "Gray" if o["colour"] == "monochrome" else "RGB"
+        if want in ppd["ColorModel"][0]:
+            cmd += ["-o", f"ColorModel={want}"]
+    if o.get("paper"):
+        cmd += ["-o", f"{'PageSize' if 'PageSize' in ppd else 'media'}={o['paper']}"]
+    if o.get("quality") and "cupsPrintQuality" in ppd:
+        cmd += ["-o", f"cupsPrintQuality={o['quality']}"]
+    if o["up"] > 1:
+        cmd += ["-o", f"number-up={o['up']}"]
+    if o["orient"] != "auto":
+        cmd += ["-o", f"orientation-requested={3 if o['orient'] == 'portrait' else 4}"]
+    if o["scale"] == "fit":
+        cmd += ["-o", "fit-to-page"]
+    else:
+        cmd += ["-o", "print-scaling=none"]
+    if kind == "text":
+        cmd += ["-o", "document-format=text/plain"]
+        if o["header"]:
+            cmd += ["-o", "prettyprint"]
+    cmd += ["--", path]
+    return cmd
+
+
+def to_pdf(path):
+    """LibreOffice conversion for office files. Returns the PDF path or raises."""
+    out = os.path.join(CACHE, "converted")
+    os.makedirs(out, exist_ok=True)
+    code, _, err = run([SOFFICE, "--headless", "--convert-to", "pdf", "--outdir", out, path], timeout=120)
+    pdf = os.path.join(out, os.path.splitext(os.path.basename(path))[0] + ".pdf")
+    if code or not os.path.exists(pdf):
+        raise RuntimeError(err.strip().splitlines()[-1] if err.strip() else "conversion failed")
+    return pdf
+
+
+def submit(queue, entry, opts, ppd):
+    """Send one file. Returns (job id or None, message)."""
+    path, kind = entry.path, entry.kind
+    if kind == "office":
+        if not SOFFICE:
+            return None, f"{entry.name}: needs LibreOffice to print"
+        try:
+            path, kind = to_pdf(path), "pdf"
+        except RuntimeError as e:
+            return None, f"{entry.name}: {e}"
+    cmd = lp_command(queue, path, entry.name, opts, ppd, kind)
+    if DRY:
+        os.makedirs(CACHE, exist_ok=True)
+        with open(os.path.join(CACHE, "dry-run.log"), "a") as f:
+            f.write(" ".join(cmd) + "\n")
+        return 0, "dry run"
+    code, out, err = run(cmd, timeout=60)
+    m = re.search(r"request id is \S+-(\d+)", out)
+    if code or not m:
+        return None, f"{entry.name}: {(err or out).strip() or 'lp failed'}"
+    return int(m.group(1)), "sent"
+
+
+# ── saved state ─────────────────────────────────────────────────────────────
+def load_state():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(d):
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(d, f, indent=1)
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
+
+
+# ── previews (background) ───────────────────────────────────────────────────
+def pdf_info(path):
+    _, out, _ = run(["pdfinfo", path])
+    pages = re.search(r"^Pages:\s+(\d+)", out, re.M)
+    size = re.search(r"^Page size:\s+(.+)$", out, re.M)
+    paper = None
+    if size:
+        m = re.search(r"\(([^)]+)\)", size.group(1))
+        paper = m.group(1) if m else size.group(1).replace(" pts", " pt")
+    return {"pages": int(pages.group(1)) if pages else None, "paper": paper}
+
+
+def text_info(path):
+    try:
+        with open(path, errors="replace") as f:
+            lines = f.read(400_000).splitlines()
+    except OSError:
+        return {"pages": None, "lines": []}
+    rows = sum(max(1, math.ceil(len(l.expandtabs()) / 80)) for l in lines)
+    return {"pages": max(1, math.ceil(rows / 62)), "lines": lines[:200], "count": len(lines)}
+
+
+def thumb(path, page):
+    os.makedirs(os.path.join(CACHE, "thumbs"), exist_ok=True)
+    h = hashlib.sha1(f"{path}:{os.path.getmtime(path)}:{page}".encode()).hexdigest()[:16]
+    base = os.path.join(CACHE, "thumbs", h)
+    if not os.path.exists(base + ".png"):
+        run(["pdftoppm", "-png", "-f", str(page), "-l", str(page), "-scale-to", "900",
+             "-singlefile", path, base], timeout=20)
+    return base + ".png" if os.path.exists(base + ".png") else None
+
+
+# ── the app ─────────────────────────────────────────────────────────────────
+class App(K.Base):
+    NAME = "press"
+    REVEAL = "glitch"          # stylebook picks (2026-11-29)
+    IDLE = "glitch"
+    FONT_STYLE = "round"
+    BANNER_COLOR = "mono"
+    SPINNER = "|/-\\"
+    LOADER = "blocks"
+    SELECT = "arrow"
+    CHIPS = "trailing"
+    ENTRANCE = "flash"
+    MIN = (90, 22)
+
+    def __init__(self, scr, plain, args):
+        super().__init__(scr, plain)
+        st = load_state()
+        self.opts = dict(DEFAULTS)
+        self.opts.update({k: v for k, v in st.get("opts", {}).items() if k in DEFAULTS or k in ("paper", "quality")})
+        self.opts["copies"], self.opts["pages"] = 1, "all"        # never carry these over
+        self.printers, default = printers()
+        names = [p[0] for p in self.printers]
+        self.queue = st.get("printer") if st.get("printer") in names else default
+        self.ppd = ppd_options(self.queue) if self.queue else {}
+        self.fix_ppd_opts()
+        self.marked = set()
+        start = st.get("dir") or os.path.expanduser("~/Documents")
+        if args.files:
+            first = os.path.abspath(os.path.expanduser(args.files[0]))
+            start = first if os.path.isdir(first) else os.path.dirname(first)
+            self.marked = {os.path.abspath(os.path.expanduser(f)) for f in args.files
+                           if os.path.isfile(os.path.expanduser(f))}
+        if not os.path.isdir(start):
+            start = os.path.expanduser("~")
+        self.hidden = False
+        self.all = False
+        self.filter, self.filtering = "", False
+        self.focus = "files"           # files | options | queue
+        self.osel = 0
+        self.qsel = 0
+        self.ppage = 1                  # preview page
+        self.st = None
+        self.st_lock = threading.Lock()
+        self.pool = cf.ThreadPoolExecutor(3)
+        self.info, self.thumbs, self.pending = {}, {}, set()
+        self.cd(start, select=os.path.basename(min(self.marked)) if self.marked else None)
+        self.refresh_status()
+        self._last_poll = time.time()
+
+    # ── state ────────────────────────────────────────────────────────────
+    def fix_ppd_opts(self):
+        sizes = [c for c in self.ppd.get("PageSize", ([], None))[0]
+                 if "Borderless" not in c and not c.startswith("Custom")]
+        self.papers = sizes
+        if sizes and self.opts.get("paper") not in sizes:
+            d = self.ppd["PageSize"][1]
+            self.opts["paper"] = d if d in sizes else sizes[0]
+        q = self.ppd.get("cupsPrintQuality", ([], None))
+        self.qualities = q[0]
+        if q[0] and self.opts.get("quality") not in q[0]:
+            self.opts["quality"] = q[1]
+
+    def save(self):
+        save_state({"printer": self.queue, "dir": self.dir,
+                    "opts": {k: v for k, v in self.opts.items() if k not in ("copies", "pages")}})
+
+    def refresh_status(self):
+        def work(q=self.queue):
+            s = status(q)
+            with self.st_lock:
+                self.st = s
+        self.pool.submit(work)
+        self._last_poll = time.time()
+
+    # ── files ────────────────────────────────────────────────────────────
+    def cd(self, path, select=None):
+        self.dir = os.path.abspath(path)
+        try:
+            names = os.listdir(self.dir)
+        except OSError as e:
+            self.say(f"can't open: {e.strerror}", "error")
+            names = []
+        ents = [Entry(os.path.join(self.dir, n)) for n in names
+                if self.hidden or not n.startswith(".")]
+        ents.sort(key=lambda e: (not e.is_dir, e.name.casefold()))
+        self.entries = ents
+        self.sel, self.top = 0, 0
+        self.filter = ""
+        if select:
+            for i, e in enumerate(self.visible()):
+                if e.name == select:
+                    self.sel = i
+        self.ppage = 1
+
+    def visible(self):
+        out = [Entry(os.path.dirname(self.dir), "..")] if self.dir != "/" else []
+        f = self.filter.casefold()
+        for e in self.entries:
+            if f and f not in e.name.casefold():
+                continue
+            if not self.all and not e.is_dir and not e.kind:
+                continue
+            out.append(e)
+        return out
+
+    def current(self):
+        vis = self.visible()
+        return vis[self.sel] if vis and self.sel < len(vis) else None
+
+    def targets(self):
+        if self.marked:
+            return [Entry(p) for p in sorted(self.marked) if os.path.isfile(p)]
+        e = self.current()
+        return [e] if e and not e.is_dir and e.name != ".." else []
+
+    # ── background info ──────────────────────────────────────────────────
+    def want_info(self, e):
+        if e.key in self.info or ("i",) + e.key in self.pending:
+            return self.info.get(e.key)
+        if e.kind not in ("pdf", "text"):
+            self.info[e.key] = {"pages": 1 if e.kind == "image" else None}
+            return self.info[e.key]
+        self.pending.add(("i",) + e.key)
+
+        def work():
+            try:
+                self.info[e.key] = pdf_info(e.path) if e.kind == "pdf" else text_info(e.path)
+            finally:
+                self.pending.discard(("i",) + e.key)
+        self.pool.submit(work)
+        return None
+
+    def want_thumb(self, e, page):
+        k = e.key + (page,)
+        if k in self.thumbs or ("t",) + k in self.pending:
+            return self.thumbs.get(k)
+        self.pending.add(("t",) + k)
+
+        def work():
+            try:
+                self.thumbs[k] = thumb(e.path, page)
+            finally:
+                self.pending.discard(("t",) + k)
+        self.pool.submit(work)
+        return None
+
+    def pages_of(self, e):
+        i = self.info.get(e.key)
+        return i.get("pages") if i else None
+
+    def sheets(self, ents):
+        """Paper this print will use, or None while something is unknown."""
+        total = 0
+        o = self.opts
+        for e in ents:
+            p = self.pages_of(e)
+            if p is None:
+                return None
+            n = count_range(o["pages"], p)
+            n = math.ceil(n / o["up"])
+            if o["sides"] != "one-sided":
+                n = math.ceil(n / 2)
+            total += n * o["copies"]
+        return total
+
+    # ── drawing ──────────────────────────────────────────────────────────
+    def header(self, W):
+        bx = self.banner_w + 5
+        s = self.st
+        p = dict(self.printers).get(self.queue, self.queue or "no printer")
+        if not s:
+            self.put(0, bx, p, self.C["fg"] | curses.A_BOLD)
+            self.put(1, bx, "asking the printer…", self.C["dim"])
+            return
+        state = {"idle": "ready", "processing": "printing", "stopped": "paused"}.get(s["state"], s["state"])
+        if not s["enabled"]:
+            state = "paused"
+        col = {"ready": "green", "printing": "secondary", "paused": "error"}.get(state, "yellow")
+        self.put(0, bx, p, self.C["fg"] | curses.A_BOLD)
+        x = bx + K.swidth(p) + 2
+        dot = "●" if state != "printing" or int(time.time() * 3) % 2 else "○"
+        self.put(0, x, f"{dot} {state}", self.C.get(col, self.C["fg"]) | curses.A_BOLD)
+        x += len(state) + 4
+        notes = [r for r in s["reasons"] if r != "ink low" or not s["ink"]]
+        if s["jobs"]:
+            notes.insert(0, f"{len(s['jobs'])} in queue")
+        if notes:
+            self.put(0, x, " · ".join(notes), self.C["yellow"])
+        x = bx
+        for name, lv, colour in s["ink"]:
+            self.put(1, x, name, self.C["dim"])
+            x += K.swidth(name) + 1
+            x = self.ink_bar(1, x, lv, colour) + 3
+        if not s["ink"]:
+            self.put(1, bx, "ink level unknown", self.C["dim"])
+
+    def ink_bar(self, y, x, lv, colour):
+        n = 10
+        full = round(n * max(lv, 0) / 100)
+        cmy = [self.C["cyan"], self.C["magenta"], self.C["yellow"]]
+        multi = colour.count("#") > 1
+        for i in range(n):
+            if i < full:
+                a = cmy[i % 3] if multi else self.C["fg"]
+                if lv < 15:
+                    a = self.C["error"]
+                self.put(y, x + i, "█", a)
+            else:
+                self.put(y, x + i, "░", self.C["dim"])
+        txt = f"{lv}%" if lv >= 0 else "?"
+        self.put(y, x + n + 1, txt, self.C["error"] | curses.A_BOLD if 0 <= lv < 25 else self.C["dim"])
+        return x + n + 1 + len(txt)
+
+    def draw(self):
+        fr = self.frame()
+        if not fr:
+            return
+        H, W = fr
+        self.banner(0, 2)
+        self.header(W)
+        if self.focus == "queue":
+            self.draw_queue(H, W)
+        else:
+            lw = max(38, min(W // 2, 70))
+            self.draw_files(4, 0, lw, H - 6)
+            for y in range(4, H - 2):
+                self.put(y, lw, "│", self.C["dim"])
+            self.draw_right(4, lw + 2, W - lw - 3, H - 6)
+        self.footer(self.keys(), H, W)
+        self.show()
+
+    def keys(self):
+        if self.filtering:
+            return [("type", "filter"), ("⏎", "keep"), ("esc", "clear")]
+        if self.focus == "queue":
+            return [("↑↓", "pick"), ("x", "cancel job"), ("X", "cancel all"), ("e", "resume"),
+                    ("esc", "back")]
+        if self.focus == "options":
+            return [("↑↓", "option"), ("←→", "change"), ("⏎", "type"), ("p", "print"),
+                    ("r", "reset"), ("tab", "files"), ("esc", "back")]
+        return [("⏎", "open"), ("space", "mark"), ("p", "print"), ("tab", "options"),
+                ("/", "filter"), ("w", "queue"), ("a", "all files" if not self.all else "printable"),
+                ("[ ]", "page"), ("esc", "quit")]
+
+    def draw_files(self, y, x, w, h):
+        home = os.path.expanduser("~")
+        path = "~" + self.dir[len(home):] if self.dir.startswith(home) else self.dir
+        self.put(y, x + 2, K.fit(path, w - 4), self.C["primary"] | curses.A_BOLD)
+        if self.filtering or self.filter:
+            cur = "▏" if self.filtering and int(time.time() * 2) % 2 else " "
+            self.put(y + 1, x + 2, f"/ {self.filter}{cur}", self.C["secondary"])
+        elif self.marked:
+            self.put(y + 1, x + 2, f"{len(self.marked)} marked · space unmarks", self.C["tertiary"])
+        vis = self.visible()
+        rows = h - 3
+        self.sel, self.top = self.clamp(self.sel, self.top, len(vis), rows)
+        focus = self.focus == "files"
+        for i, e in enumerate(vis[self.top:self.top + rows]):
+            idx = self.top + i
+            yy = y + 2 + i
+            on = idx == self.sel
+            if not self.rowin(idx):
+                continue
+            self.rowfill(yy, x + 1, w - 2, on and focus)
+            self.rowmark(yy, x + 1, on and focus)
+            mark = e.path in self.marked
+            ok = e.is_dir or printable(e.kind)
+            col = (self.C["primary"] if e.is_dir else self.C["tertiary"] if mark
+                   else self.C["fg"] if ok else self.C["dim"])
+            icon = ICON.get(e.kind, ICON[None])
+            self.put(yy, x + 3, "✓" if mark else " ", self.rowattr(self.C["tertiary"] | curses.A_BOLD, on and focus))
+            self.put(yy, x + 5, icon, self.rowattr(col, on and focus))
+            meta = "" if e.is_dir else human(e.size)
+            name = e.name + ("/" if e.is_dir and e.name != ".." else "")
+            self.put(yy, x + 7, K.fit(name, w - 10 - len(meta)),
+                     self.rowattr(col | (curses.A_BOLD if on else 0), on and focus))
+            if meta:
+                self.put(yy, x + w - 2 - len(meta), meta, self.rowattr(self.C["dim"], on and focus))
+        if not vis or (len(vis) == 1 and vis[0].name == ".."):
+            msg = f"(·_·)  nothing matches “{self.filter}”" if self.filter else "(  ¨ )  nothing printable here"
+            self.put(y + 4, x + 4, msg, self.C["dim"])
+            if not self.all and not self.filter:
+                self.put(y + 5, x + 4, "a shows every file", self.C["dim"])
+
+    def draw_right(self, y, x, w, h):
+        oh = len(self.option_rows()) + 3
+        ph = h - oh - 1
+        e = self.current()
+        if ph >= 6:
+            self.preview(e, y, x, w, ph)
+        else:
+            self.img.clear()
+        self.draw_options(y + max(ph, 0) + (1 if ph >= 6 else 0), x, w, oh)
+
+    def preview(self, e, y, x, w, h):
+        if not e or e.name == "..":
+            self.img.clear()
+            self.put(y, x, "pick a file on the left", self.C["dim"])
+            self.paper_art(y + 2, x, w, h - 2)
+            return
+        if e.is_dir:
+            self.img.clear()
+            try:
+                n = len([f for f in os.listdir(e.path) if not f.startswith(".")])
+            except OSError:
+                n = 0
+            self.put(y, x, f"{ICON['dir']}  {e.name}/", self.C["primary"] | curses.A_BOLD)
+            self.put(y + 1, x, f"folder · {n} items · ⏎ opens", self.C["dim"])
+            return
+        info = self.want_info(e)
+        pages = info.get("pages") if info else None
+        kind = KIND_NAME.get(e.kind, "can't print this type")
+        head = f"{ICON.get(e.kind, ICON[None])}  {e.name}"
+        self.put(y, x, K.fit(head, w), self.C["secondary"] | curses.A_BOLD)
+        bits = [kind, human(e.size)]
+        if pages:
+            bits.append(f"{'≈' if e.kind == 'text' else ''}{pages} page{'s' if pages != 1 else ''}")
+        if info and info.get("paper"):
+            bits.append(info["paper"])
+        if e.kind == "pdf" and pages and pages > 1:
+            bits.append(f"showing p{self.ppage}")
+        if info is None:
+            bits.append(self.SPINNER[int(time.time() * 12) % len(self.SPINNER)])
+        self.put(y + 1, x, K.fit(" · ".join(bits), w), self.C["dim"])
+        by, bh = y + 3, h - 3
+        if e.kind in ("pdf", "image"):
+            pic = e.path
+            if e.kind == "pdf":
+                if pages:
+                    self.ppage = max(1, min(self.ppage, pages))
+                pic = self.want_thumb(e, self.ppage)
+            if not self.img.enabled:
+                self.put(by, x, "(open in kitty to see a preview)", self.C["dim"])
+            elif pic and not self._modal:
+                if self.img.show(pic, x, by, w, bh):
+                    self.scr.redrawwin()
+            elif not pic:
+                self.img.clear()
+                if ("t",) + e.key + (self.ppage,) in self.pending:
+                    self.paper_art(by, x, w, bh, busy=True)
+            return
+        self.img.clear()
+        if e.kind == "text" and info:
+            lines = info.get("lines", [])
+            pw = min(w, 84)
+            self.box(by - 1, x, bh + 1, pw, self.C["dim"])
+            for i, l in enumerate(lines[:bh - 1]):
+                self.put(by + i, x + 2, K.fit(l.expandtabs(4), pw - 4), self.C["variant"])
+            return
+        if e.kind == "office":
+            msg = ("converts to PDF with LibreOffice when printed" if SOFFICE
+                   else "needs LibreOffice to print (pacman -S libreoffice-fresh),")
+            self.put(by, x, msg, self.C["dim"] if SOFFICE else self.C["yellow"])
+            if not SOFFICE:
+                self.put(by + 1, x, "or export it to PDF first", self.C["yellow"])
+            return
+        if not e.kind:
+            self.put(by, x, "CUPS can't print this kind of file.", self.C["yellow"])
+            self.put(by + 1, x, "PDF, text and pictures work.", self.C["dim"])
+
+    def paper_art(self, y, x, w, h, busy=False):
+        art = ["┌──────────╮ ", "│ ▬▬▬▬▬▬   ╰╮", "│ ▬▬▬▬▬▬▬▬▬ │", "│ ▬▬▬▬▬▬▬   │",
+               "│           │", "│ ▬▬▬▬▬▬▬▬▬ │", "│ ▬▬▬▬      │", "└───────────┘"]
+        if h < len(art) + 1:
+            return
+        x0 = x + max(0, (min(w, 40) - 13) // 2)
+        for i, l in enumerate(art):
+            self.put(y + i, x0, l, self.C["dim"])
+        if busy:
+            sp = self.SPINNER[int(time.time() * 12) % len(self.SPINNER)]
+            self.put(y + len(art), x0, f"{sp} rendering", self.C["dim"])
+
+    def option_rows(self):
+        """(key, label, display value, can change)"""
+        o = self.opts
+        rows = [("printer", "printer", dict(self.printers).get(self.queue, self.queue or "none"),
+                 len(self.printers) > 1),
+                ("copies", "copies", str(o["copies"]), True),
+                ("pages", "pages", "all" if o["pages"] == "all" else o["pages"], True),
+                ("sides", "sides", dict(SIDES)[o["sides"]], True),
+                ("colour", "colour", dict(COLOUR)[o["colour"]], True)]
+        if self.papers:
+            rows.append(("paper", "paper", o["paper"], True))
+        if self.qualities:
+            rows.append(("quality", "quality", QUALITY_NAMES.get(o["quality"], o["quality"]), True))
+        rows += [("up", "layout", dict(UP)[o["up"]], True),
+                 ("orient", "orientation", dict(ORIENT)[o["orient"]], True),
+                 ("scale", "scaling", dict(SCALE)[o["scale"]], True),
+                 ("header", "text pages", dict(HEADER)[o["header"]], True)]
+        return rows
+
+    def draw_options(self, y, x, w, h):
+        tg = self.targets()
+        if tg:
+            what = f"{len(tg)} files" if len(tg) > 1 else tg[0].name
+            sh = self.sheets(tg)
+            tail = f" · {'≈' if any(t.kind == 'text' for t in tg) else ''}{sh} sheet{'s' if sh != 1 else ''}" \
+                if sh is not None else ""
+            self.put(y, x, K.fit(f"print {what}{tail}", w), self.C["primary"] | curses.A_BOLD)
+        else:
+            self.put(y, x, "print options", self.C["primary"] | curses.A_BOLD)
+        self.put(y + 1, x, "─" * min(w, 60), self.C["dim"])
+        focus = self.focus == "options"
+        rows = self.option_rows()
+        self.osel = max(0, min(self.osel, len(rows) - 1))
+        lw = 13
+        for i, (k, label, val, can) in enumerate(rows):
+            yy = y + 2 + i
+            on = focus and i == self.osel
+            self.rowfill(yy, x, min(w, 60), on)
+            self.rowmark(yy, x, on)
+            self.put(yy, x + 2, label, self.rowattr(self.C["dim"], on))
+            changed = k in DEFAULTS and self.opts[k] != DEFAULTS[k]
+            va = self.C["tertiary"] if changed else self.C["fg"]
+            shown = f"‹ {val} ›" if on and can else val
+            self.put(yy, x + 2 + lw, K.fit(shown, w - lw - 3), self.rowattr(va | (curses.A_BOLD if on else 0), on))
+
+    def draw_queue(self, H, W):
+        y, x, w = 4, 2, W - 4
+        s = self.st or {"jobs": [], "done": []}
+        self.img.clear()
+        self.put(y, x, "print queue", self.C["primary"] | curses.A_BOLD)
+        self.put(y, x + 13, f"· {dict(self.printers).get(self.queue, self.queue)}", self.C["dim"])
+        self.put(y + 1, x, "─" * w, self.C["dim"])
+        jobs = s["jobs"]
+        self.qsel = max(0, min(self.qsel, len(jobs) - 1))
+        if not jobs:
+            art = ["   ___________   ", "  │  ┌─────┐  │  ", " ┌┴──┴─────┴──┴┐ ",
+                   " │  ●      ═══ │ ", " └┬────────────┬┘ ", "  └────────────┘  "]
+            for i, l in enumerate(art):
+                self.center(y + 3 + i, l, self.C["dim"])
+            self.center(y + 10, "nothing waiting to print", self.C["dim"])
+        t = time.time()
+        for i, j in enumerate(jobs):
+            yy = y + 2 + i
+            on = i == self.qsel
+            self.rowfill(yy, x, w, on)
+            self.rowmark(yy, x, on)
+            active = j["rank"] == "active"
+            st = ("printing " + "▁▂▃▄▅▆▇█"[int(t * 8) % 8]) if active else f"waiting ({j['rank']})"
+            self.put(yy, x + 2, f"#{j['id']:<5}", self.rowattr(self.C["dim"], on))
+            self.put(yy, x + 10, K.fit(j["name"], w - 40),
+                     self.rowattr(self.C["fg"] | curses.A_BOLD, on))
+            self.put(yy, x + w - 28, human(j["size"]), self.rowattr(self.C["dim"], on))
+            self.put(yy, x + w - 16, st, self.rowattr(self.C["secondary"] if active else self.C["yellow"], on))
+        dy = max(y + 4 + len(jobs), y + 12 if not jobs else 0)
+        if s["done"] and dy + 2 < H - 2:
+            self.put(dy, x, "done lately", self.C["dim"] | curses.A_BOLD)
+            for i, j in enumerate(s["done"][: H - dy - 4]):
+                self.put(dy + 1 + i, x + 2, f"#{j['id']:<5} {human(j['size']):>9}   {j['when']}", self.C["dim"])
+
+    # ── actions ──────────────────────────────────────────────────────────
+    def change(self, d):
+        k = self.option_rows()[self.osel][0]
+        o = self.opts
+
+        def cyc(values, cur):
+            vals = [v[0] if isinstance(v, tuple) else v for v in values]
+            i = vals.index(cur) if cur in vals else 0
+            return vals[(i + d) % len(vals)]
+        if k == "printer" and len(self.printers) > 1:
+            self.queue = cyc([p[0] for p in self.printers], self.queue)
+            self.ppd = ppd_options(self.queue)
+            self.fix_ppd_opts()
+            self.st = None
+            self.refresh_status()
+        elif k == "copies":
+            o["copies"] = max(1, min(99, o["copies"] + d))
+        elif k == "pages":
+            self.edit_pages()
+        elif k == "sides":
+            o["sides"] = cyc(SIDES, o["sides"])
+        elif k == "colour":
+            o["colour"] = cyc(COLOUR, o["colour"])
+        elif k == "paper":
+            o["paper"] = cyc(self.papers, o["paper"])
+        elif k == "quality":
+            o["quality"] = cyc(self.qualities, o["quality"])
+        elif k == "up":
+            o["up"] = cyc(UP, o["up"])
+        elif k == "orient":
+            o["orient"] = cyc(ORIENT, o["orient"])
+        elif k == "scale":
+            o["scale"] = cyc(SCALE, o["scale"])
+        elif k == "header":
+            o["header"] = not o["header"]
+
+    def edit_pages(self):
+        cur = "" if self.opts["pages"] == "all" else self.opts["pages"]
+        v = self.ask("pages", "e.g. 1-3,7 · empty = all pages", initial=cur)
+        if v is None:
+            return
+        v = v.replace(" ", "")
+        if not v or v.lower() == "all":
+            self.opts["pages"] = "all"
+        elif RANGE_RE.match(v):
+            self.opts["pages"] = v
+        else:
+            self.say("pages look like 1-3,7", "error")
+
+    def edit_copies(self, initial=""):
+        v = self.ask("copies", "how many copies (1-99)", initial=initial)
+        if v and v.isdigit() and 1 <= int(v) <= 99:
+            self.opts["copies"] = int(v)
+        elif v is not None:
+            self.say("copies must be 1-99", "error")
+
+    def do_print(self):
+        tg = self.targets()
+        if not self.queue:
+            self.say("no printer set up in CUPS", "error")
+            return
+        if not tg:
+            self.say("pick a file (or mark some with space)", "yellow")
+            return
+        bad = [t for t in tg if not printable(t.kind)]
+        if bad:
+            why = "needs LibreOffice" if bad[0].kind == "office" else "can't be printed"
+            self.say(f"{bad[0].name} {why}", "error")
+            return
+        o = self.opts
+        what = f"{len(tg)} files" if len(tg) > 1 else tg[0].name
+        bits = [f"{o['copies']}×" if o["copies"] > 1 else "",
+                "double-sided" if o["sides"] != "one-sided" else "",
+                "b&w" if o["colour"] == "monochrome" else "",
+                f"pages {o['pages']}" if o["pages"] != "all" else ""]
+        extra = ", ".join(b for b in bits if b)
+        if not self.confirm(f"print {K.fit(what, 34)}{' (' + extra + ')' if extra else ''}?", danger=False):
+            self.say("not printed", "yellow")
+            return
+        results = []
+        done = threading.Event()
+
+        def work():
+            try:
+                for t in tg:
+                    results.append(submit(self.queue, t, dict(o), self.ppd))
+            finally:
+                done.set()
+        threading.Thread(target=work, daemon=True).start()
+        self.feed(done, len(tg))
+        ok = [r for r in results if r[0] is not None]
+        fails = [r[1] for r in results if r[0] is None]
+        if fails:
+            self.say(fails[0], "error")
+        elif DRY:
+            self.say(f"dry run · see {CACHE}/dry-run.log", "yellow")
+        else:
+            ids = ", ".join(f"#{r[0]}" for r in ok)
+            self.say(f"sent {ids} to {dict(self.printers).get(self.queue, self.queue)}", "green")
+        if ok:
+            self.marked.clear()
+            self.opts["copies"], self.opts["pages"] = 1, "all"
+            self.save()
+            self.refresh_status()
+
+    def feed(self, done, n):
+        """Paper sliding out of a little printer while lp runs."""
+        self._modal += 1
+        self.img.clear()
+        start = time.time()
+        self.scr.timeout(30)
+        body = ["╭──────────────────╮", "│ ●  ▔▔▔▔▔▔▔▔  ═══ │", "╰─┬──────────────┬─╯"]
+        try:
+            while not done.is_set() or (not self.plain and time.time() - start < 0.9):
+                self.draw()
+                H, W = self.scr.getmaxyx()
+                bw = 30
+                bx, by = (W - bw) // 2, H // 2 - 6
+                self.box(by, bx, 12, bw, self.C["primary"], "printing")
+                px = bx + (bw - 20) // 2
+                for i, l in enumerate(body):
+                    self.put(by + 2 + i, px, l, self.C["fg"])
+                t = time.time() - start
+                out = min(5, int(t * 9))
+                for r in range(out):
+                    ink = "▬▬▬▬▬▬▬▬" if (r + int(t * 9)) % 3 else "▬▬▬▬▬   "
+                    self.put(by + 5 + r, px + 3, f"│ {ink} │" if r < out - 1 else "└──────────┘"[:12],
+                             self.C["dim"] if r < out - 1 else self.C["dim"])
+                sp = self.SPINNER[int(t * 12) % len(self.SPINNER)]
+                self.center(by + 11, f" {sp} sending {n} file{'s' if n > 1 else ''} ", self.C["dim"], bx, bw)
+                self.scr.refresh()
+                self.scr.getch()
+        finally:
+            self.scr.timeout(self.TICK)
+            self._modal -= 1
+
+    def queue_action(self, ch):
+        s = self.st or {"jobs": []}
+        jobs = s["jobs"]
+        if ch == "x" and jobs:
+            j = jobs[self.qsel]
+            if self.confirm(f"cancel #{j['id']} {K.fit(j['name'], 30)}?"):
+                code, _, err = run(["cancel", f"{self.queue}-{j['id']}"])
+                self.say(f"cancelled #{j['id']}" if not code else err.strip(), "green" if not code else "error")
+        elif ch == "X" and jobs:
+            if self.confirm(f"cancel all {len(jobs)} jobs?"):
+                code, _, err = run(["cancel", "-a", self.queue])
+                self.say("queue cleared" if not code else err.strip(), "green" if not code else "error")
+        elif ch == "e":
+            code, _, err = run(["cupsenable", self.queue])
+            self.say("printer resumed" if not code else (err.strip() or "couldn't resume"),
+                     "green" if not code else "error")
+        self.refresh_status()
+
+    # ── input ────────────────────────────────────────────────────────────
+    def key_files(self, ch):
+        vis = self.visible()
+        e = self.current()
+        if self.filtering:
+            if ch in ("\x1b",):
+                self.filter, self.filtering = "", False
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                self.filtering = False
+            elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                self.filter = self.filter[:-1]
+            elif isinstance(ch, str) and ch.isprintable():
+                self.filter += ch
+                self.sel = 1 if vis and vis[0].name == ".." else 0
+            elif ch in (curses.KEY_UP, curses.KEY_DOWN):
+                self.sel += -1 if ch == curses.KEY_UP else 1
+            return
+        if ch in (curses.KEY_DOWN, "j"):
+            self.sel += 1
+            self.ppage = 1
+        elif ch in (curses.KEY_UP, "k"):
+            self.sel -= 1
+            self.ppage = 1
+        elif ch in (curses.KEY_NPAGE,):
+            self.sel += 10
+        elif ch in (curses.KEY_PPAGE,):
+            self.sel -= 10
+        elif ch in (curses.KEY_HOME, "g"):
+            self.sel = 0
+        elif ch in (curses.KEY_END, "G"):
+            self.sel = len(vis) - 1
+        elif ch in ("\n", "\r", curses.KEY_ENTER, curses.KEY_RIGHT, "l") and e:
+            if e.is_dir:
+                self.cd(e.path, select=os.path.basename(self.dir) if e.name == ".." else None)
+            elif ch not in (curses.KEY_RIGHT, "l"):
+                self.focus = "options"
+        elif ch in (curses.KEY_LEFT, "h", curses.KEY_BACKSPACE, "\x7f", "\b") and self.dir != "/":
+            self.cd(os.path.dirname(self.dir), select=os.path.basename(self.dir))
+        elif ch == " " and e and not e.is_dir:
+            self.marked.symmetric_difference_update({e.path})
+            self.sel += 1
+        elif ch == "/":
+            self.filtering = True
+        elif ch == ".":
+            self.hidden = not self.hidden
+            self.cd(self.dir, select=e.name if e else None)
+        elif ch == "a":
+            self.all = not self.all
+            self.say("showing every file" if self.all else "showing printable files", "secondary")
+        elif ch == "~":
+            self.cd(os.path.expanduser("~"))
+        elif ch == "]":
+            self.ppage += 1
+        elif ch == "[":
+            self.ppage = max(1, self.ppage - 1)
+        elif ch == "u":
+            self.marked.clear()
+
+    def key_options(self, ch):
+        rows = self.option_rows()
+        k = rows[self.osel][0]
+        if ch in (curses.KEY_DOWN, "j"):
+            self.osel = (self.osel + 1) % len(rows)
+        elif ch in (curses.KEY_UP, "k"):
+            self.osel = (self.osel - 1) % len(rows)
+        elif ch in (curses.KEY_RIGHT, "l", " "):
+            self.change(1)
+        elif ch in (curses.KEY_LEFT, "h"):
+            self.change(-1)
+        elif ch in ("\n", "\r", curses.KEY_ENTER):
+            if k == "copies":
+                self.edit_copies()
+            elif k == "pages":
+                self.edit_pages()
+            else:
+                self.change(1)
+        elif isinstance(ch, str) and ch.isdigit() and k == "copies":
+            self.edit_copies(ch)
+        elif isinstance(ch, str) and ch.isdigit() and k == "pages":
+            v = self.ask("pages", "e.g. 1-3,7 · empty = all pages", initial=ch)
+            if v is not None:
+                v = v.replace(" ", "")
+                if not v:
+                    self.opts["pages"] = "all"
+                elif RANGE_RE.match(v):
+                    self.opts["pages"] = v
+                else:
+                    self.say("pages look like 1-3,7", "error")
+        elif ch == "r":
+            keep = {k: self.opts[k] for k in ("paper", "quality") if k in self.opts}
+            self.opts = dict(DEFAULTS, **keep)
+            self.fix_ppd_opts()
+            self.say("options reset", "secondary")
+
+    def run(self):
+        self.intro(ready=lambda: self.st is not None, minimum=0.7, text="warming up the printer…")
+        while True:
+            if time.time() - self._last_poll > (3 if self.focus == "queue" or (self.st and self.st["jobs"]) else 15):
+                self.refresh_status()
+            self.draw()
+            ch = self.key()
+            if ch is None or ch == curses.KEY_RESIZE:
+                if ch == curses.KEY_RESIZE:
+                    self.wipe()
+                continue
+            if ch == "\x03" or (ch == "q" and not self.filtering):
+                break
+            if ch == "\x1b" and not self.filtering:
+                if self.focus != "files":
+                    self.focus = "files"
+                    continue
+                if self.filter:
+                    self.filter = ""
+                    continue
+                if self.marked:
+                    self.marked.clear()
+                    self.say("marks cleared", "secondary")
+                    continue
+                break
+            if not self.filtering:
+                if ch == "\t" or ch == curses.KEY_BTAB:
+                    self.focus = "options" if self.focus != "options" else "files"
+                    continue
+                if ch == "w":
+                    self.focus = "files" if self.focus == "queue" else "queue"
+                    self.refresh_status()
+                    continue
+                if ch == "p" and self.focus != "queue":
+                    self.do_print()
+                    continue
+            if self.focus == "files":
+                self.key_files(ch)
+            elif self.focus == "options":
+                self.key_options(ch)
+            elif self.focus == "queue":
+                if ch in (curses.KEY_DOWN, "j"):
+                    self.qsel += 1
+                elif ch in (curses.KEY_UP, "k"):
+                    self.qsel -= 1
+                elif ch in ("x", "X", "e"):
+                    self.queue_action(ch)
+        self.img.clear()
+        self.save()
+        self.pool.shutdown(wait=False, cancel_futures=True)
+        return None
+
+
+# ── non-interactive ─────────────────────────────────────────────────────────
+def list_text(a):
+    ps, default = printers()
+    if not ps:
+        print("no printers set up in CUPS")
+        return 1
+    for q, desc in ps:
+        s = status(q)
+        star = "*" if q == default else " "
+        print(f"{star} {desc} ({q}) · {s['state']}" + (f" · {', '.join(s['reasons'])}" if s["reasons"] else ""))
+        for name, lv, _ in s["ink"]:
+            bar = "█" * round(max(lv, 0) / 10) + "░" * (10 - round(max(lv, 0) / 10))
+            print(f"    {name:<8} {bar} {lv}%")
+        for j in s["jobs"]:
+            print(f"    #{j['id']} {j['rank']:<7} {j['name']} ({human(j['size'])})")
+        if not s["jobs"]:
+            print("    queue empty")
+    return 0
+
+
+def print_now(files):
+    st = load_state()
+    ps, default = printers()
+    names = [p[0] for p in ps]
+    q = st.get("printer") if st.get("printer") in names else default
+    if not q:
+        print("press: no printer set up in CUPS", file=sys.stderr)
+        return 1
+    o = dict(DEFAULTS)
+    o.update({k: v for k, v in st.get("opts", {}).items() if k in DEFAULTS or k in ("paper", "quality")})
+    o["copies"], o["pages"] = 1, "all"
+    ppd = ppd_options(q)
+    code = 0
+    for f in files:
+        e = Entry(os.path.abspath(os.path.expanduser(f)))
+        if e.is_dir or not printable(e.kind):
+            print(f"press: {f}: can't print this kind of file", file=sys.stderr)
+            code = 1
+            continue
+        jid, msg = submit(q, e, o, ppd)
+        if jid is None:
+            print(f"press: {msg}", file=sys.stderr)
+            code = 1
+        else:
+            print(f"{e.name} → {q} job #{jid}" if not DRY else f"{e.name}: {msg}")
+    return code
+
+
+def extra_args(ap):
+    ap.add_argument("files", nargs="*", help="files to mark (or print with --now)")
+    ap.add_argument("--now", action="store_true", help="print the files straight away")
+
+
+if __name__ == "__main__":
+    if "--now" in sys.argv:
+        files = [f for f in sys.argv[1:] if f != "--now"]
+        sys.exit(print_now(files) if files else 2)
+    sys.exit(K.main(App, "Print documents: browse, preview, set options, print, watch the queue.",
+                    list_fn=list_text, extra_args=extra_args))

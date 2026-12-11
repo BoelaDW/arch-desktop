@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+"""
+skywatch - a live ASCII sky over the Port Hills, from real local weather (SUPER+SHIFT+W).
+
+  skywatch              the sky (tui-float skywatch opens it floating)
+  skywatch --bar        one line of JSON for the waybar weather chip
+  skywatch --plain      no animations
+
+Sun and moon follow their real paths (sunrise/sunset and the moon phase are worked out
+locally, so the sky works offline); clouds, rain, snow, fog and thunder come from the
+current weather at open-meteo.com (no key, cached 15 min in ~/.cache/skywatch).
+
+Keys: w  preview other weather   t  time-warp through the day   p  side panel
+      r  refresh now             q / esc  quit
+
+Location: ~/.config/skywatch/location, one line "lat lon name" (default Christchurch).
+"""
+import curses
+import datetime as dt
+import json
+import math
+import os
+import random
+import sys
+import threading
+import time
+import urllib.request
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+
+CACHE = os.path.expanduser("~/.cache/skywatch/weather.json")
+LOCFILE = os.path.expanduser("~/.config/skywatch/location")
+STALE = 15 * 60
+SYNODIC = 29.530588853
+NEW_MOON = dt.datetime(2000, 1, 6, 18, 14, tzinfo=dt.timezone.utc)
+
+
+# ── where & when ────────────────────────────────────────────────────────────
+
+def location():
+    try:
+        parts = open(LOCFILE).read().split(None, 2)
+        return float(parts[0]), float(parts[1]), (parts[2].strip() if len(parts) > 2 else "here")
+    except (OSError, ValueError, IndexError):
+        return -43.53, 172.64, "christchurch"
+
+
+def now_local():
+    return dt.datetime.now().astimezone()
+
+
+def sun_times(day, lat, lon):
+    """NOAA approximation -> (sunrise, sunset) as local aware datetimes, or None in polar day/night."""
+    n = day.timetuple().tm_yday
+    g = 2 * math.pi / 365 * (n - 1)
+    eqt = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g)
+                    - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g) - 0.006758 * math.cos(2 * g)
+            + 0.000907 * math.sin(2 * g) - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    la = math.radians(lat)
+    x = math.cos(math.radians(90.833)) / (math.cos(la) * math.cos(decl)) - math.tan(la) * math.tan(decl)
+    if not -1 <= x <= 1:
+        return None
+    ha = math.degrees(math.acos(x))
+    midnight = dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc)
+    rise = midnight + dt.timedelta(minutes=720 - 4 * (lon + ha) - eqt)
+    sset = midnight + dt.timedelta(minutes=720 - 4 * (lon - ha) - eqt)
+    tz = now_local().tzinfo
+    return rise.astimezone(tz), sset.astimezone(tz)
+
+
+def moon_phase(when):
+    """0 = new, 0.25 = first quarter, 0.5 = full, 0.75 = last quarter."""
+    days = (when - NEW_MOON).total_seconds() / 86400
+    return (days / SYNODIC) % 1.0
+
+
+def moon_name(p):
+    names = ["new moon", "waxing crescent", "first quarter", "waxing gibbous",
+             "full moon", "waning gibbous", "last quarter", "waning crescent"]
+    return names[int((p * 8) + 0.5) % 8]
+
+
+def moon_glyph(p):
+    # nf-weather moon_new .. moon_waning_crescent_6: 28 glyphs in phase order from U+E38D
+    return chr(0xE38D + int(p * 28 + 0.5) % 28)
+
+
+class Sky:
+    """Where the sun/moon are at time `t` (a local aware datetime)."""
+
+    def __init__(self, t, lat, lon):
+        self.t = t
+        today = sun_times(t.date(), lat, lon)
+        if today is None:   # polar: pretend 6-18
+            base = t.replace(hour=6, minute=0, second=0, microsecond=0)
+            today = (base, base + dt.timedelta(hours=12))
+        self.rise, self.set = today
+        self.day = self.rise <= t <= self.set
+        if self.day:
+            self.frac = (t - self.rise) / (self.set - self.rise)
+        else:
+            if t > self.set:
+                nxt = sun_times(t.date() + dt.timedelta(days=1), lat, lon) or today
+                start, end = self.set, nxt[0]
+            else:
+                prv = sun_times(t.date() - dt.timedelta(days=1), lat, lon) or today
+                start, end = prv[1], self.rise
+            self.night_start, self.night_end = start, end
+            self.frac = (t - start) / (end - start)
+        # 0 = full day, 1 = full night, in between around dawn/dusk (40 min ramp)
+        edge = min(abs((t - self.rise).total_seconds()), abs((t - self.set).total_seconds())) / 2400
+        self.dark = (0.5 + 0.5 * min(1, edge)) if not self.day else max(0.0, 0.5 - 0.5 * min(1, edge))
+        self.twilight = edge < 1
+        self.moon = moon_phase(t)
+        self.south = lat < 0
+
+
+# ── weather ─────────────────────────────────────────────────────────────────
+
+# WMO code -> (label, kind, intensity 0..1)
+WMO = {
+    0: ("clear sky", "clear", 0), 1: ("mainly clear", "clear", 0), 2: ("partly cloudy", "cloudy", 0),
+    3: ("overcast", "cloudy", 0), 45: ("fog", "fog", .6), 48: ("freezing fog", "fog", .8),
+    51: ("light drizzle", "drizzle", .2), 53: ("drizzle", "drizzle", .35), 55: ("heavy drizzle", "drizzle", .5),
+    56: ("freezing drizzle", "drizzle", .3), 57: ("freezing drizzle", "drizzle", .5),
+    61: ("light rain", "rain", .35), 63: ("rain", "rain", .6), 65: ("heavy rain", "rain", 1),
+    66: ("freezing rain", "rain", .5), 67: ("freezing rain", "rain", .9),
+    71: ("light snow", "snow", .3), 73: ("snow", "snow", .6), 75: ("heavy snow", "snow", 1),
+    77: ("snow grains", "snow", .3), 80: ("showers", "rain", .4), 81: ("showers", "rain", .7),
+    82: ("violent showers", "rain", 1), 85: ("snow showers", "snow", .5), 86: ("snow showers", "snow", .9),
+    95: ("thunderstorm", "storm", .8), 96: ("thunder + hail", "storm", .9), 99: ("thunder + hail", "storm", 1),
+}
+GLYPH = {  # (day, night) nf-weather
+    "clear": ("", ""), "partly": ("", ""), "cloudy": ("", ""),
+    "fog": ("", ""), "drizzle": ("", ""), "rain": ("", ""),
+    "snow": ("", ""), "storm": ("", ""),
+}
+# previews for the `w` key: (name, code, cloud %, wind km/h)
+PREVIEWS = [("clear", 0, 0, 8), ("partly cloudy", 2, 45, 15), ("overcast", 3, 100, 12),
+            ("fog", 45, 90, 3), ("drizzle", 53, 95, 10), ("rain", 63, 100, 20),
+            ("nor'west gale", 65, 100, 55), ("snow", 73, 100, 6), ("thunderstorm", 95, 100, 30)]
+
+
+def describe(code):
+    return WMO.get(int(code), ("weather", "cloudy", 0))
+
+
+def glyph_for(code, day, cover=None):
+    label, kind, _ = describe(code)
+    if kind == "clear" and int(code) == 1 and (cover or 0) > 25:
+        kind = "partly"
+    if int(code) == 2:
+        kind = "partly"
+    return GLYPH.get(kind, GLYPH["cloudy"])[0 if day else 1]
+
+
+def fetch(lat, lon, timeout=6):
+    url = ("https://api.open-meteo.com/v1/forecast"
+           f"?latitude={lat:.2f}&longitude={lon:.2f}"
+           "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,"
+           "cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m,is_day"
+           "&hourly=temperature_2m,precipitation_probability"
+           "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,uv_index_max"
+           "&timezone=auto&forecast_days=4")
+    req = urllib.request.Request(url, headers={"User-Agent": "skywatch/1"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.load(r)
+    data["_fetched"] = time.time()
+    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
+    tmp = CACHE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, CACHE)
+    return data
+
+
+def cached():
+    try:
+        with open(CACHE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def weather(lat, lon, force=False):
+    """(data or None, error or None). Uses the cache when fresh or when offline."""
+    c = cached()
+    if c and not force and time.time() - c.get("_fetched", 0) < STALE:
+        return c, None
+    try:
+        return fetch(lat, lon), None
+    except Exception as e:  # offline, DNS, bad JSON... fall back to whatever we had
+        return c, (getattr(e, "reason", None) or e.__class__.__name__)
+
+
+def hourly_from_now(data, key, n=24):
+    try:
+        h = data["hourly"]
+        stamp = now_local().strftime("%Y-%m-%dT%H:00")
+        i = h["time"].index(stamp) if stamp in h["time"] else 0
+        return [v for v in h[key][i:i + n] if v is not None]
+    except (KeyError, TypeError, ValueError):
+        return []
+
+
+COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+ARROWS = "↓↙←↖↑↗→↘"   # wind FROM north blows south (↓)
+
+
+def wind_note(deg, kmh):
+    """A little local colour for Canterbury winds."""
+    if kmh >= 20 and 280 <= deg <= 340:
+        return "nor'wester blowing"
+    if kmh >= 12 and 30 <= deg <= 100:
+        return "the old easterly"
+    if kmh >= 20 and 170 <= deg <= 230:
+        return "southerly change"
+    if kmh < 4:
+        return "dead calm"
+    return ""
+
+
+def fmt_dur(sec):
+    sec = int(max(0, sec))
+    h, m = divmod(sec // 60, 60)
+    return f"{h}h {m:02d}m" if h else f"{m}m"
+
+
+# ── waybar chip ─────────────────────────────────────────────────────────────
+
+def bar():
+    lat, lon, name = location()
+    t = now_local()
+    sky = Sky(t, lat, lon)
+    data, err = weather(lat, lon)
+    tip = []
+    cls = "offline"
+    if data and "current" in data:
+        cur = data["current"]
+        code = cur.get("weather_code", 0)
+        label, kind, _ = describe(code)
+        temp = round(cur.get("temperature_2m", 0))
+        text = f"{glyph_for(code, sky.day, cur.get('cloud_cover'))} {temp}°"
+        cls = kind
+        tip.append(f"{name.title()}: {label}, {temp}° (feels {round(cur.get('apparent_temperature', temp))}°)")
+        wd, ws = cur.get("wind_direction_10m", 0), cur.get("wind_speed_10m", 0)
+        note = wind_note(wd, ws)
+        tip.append(f"wind {round(ws)} km/h {COMPASS[int((wd + 22.5) // 45) % 8]}" + (f" ({note})" if note else ""))
+        try:
+            d = data["daily"]
+            tip.append(f"today {round(d['temperature_2m_max'][0])}° / {round(d['temperature_2m_min'][0])}°, "
+                       f"rain {d['precipitation_probability_max'][0]}%")
+        except (KeyError, IndexError, TypeError):
+            pass
+        age = time.time() - data.get("_fetched", 0)
+        if err or age > 3 * STALE:
+            tip.append(f"(offline, from {fmt_dur(age)} ago)")
+            cls += " stale"
+    else:
+        text = f"{GLYPH['clear'][0] if sky.day else moon_glyph(sky.moon)} --°"
+        tip.append(f"{name.title()}: no weather yet ({err or 'offline'})")
+    if sky.day:
+        tip.append(f"sunset {sky.set:%H:%M}, in {fmt_dur((sky.set - t).total_seconds())}")
+    else:
+        tip.append(f"sunrise {sky.night_end:%H:%M}, in {fmt_dur((sky.night_end - t).total_seconds())}")
+    tip.append(f"{moon_name(sky.moon)}, {round(50 * (1 - math.cos(2 * math.pi * sky.moon)))}% lit")
+    tip.append("click: open skywatch")
+    esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    print(json.dumps({"text": text, "tooltip": esc("\n".join(tip)), "class": cls.split()}))
+    return 0
+
+
+# ── the TUI ─────────────────────────────────────────────────────────────────
+
+DIGITS = {
+    "0": ["┏━┓", "┃ ┃", "┗━┛"], "1": ["╺┓ ", " ┃ ", "╺┻╸"], "2": ["┏━┓", "┏━┛", "┗━╸"],
+    "3": ["┏━┓", "╺━┫", "┗━┛"], "4": ["╻ ╻", "┗━┫", "  ╹"], "5": ["┏━╸", "┗━┓", "┗━┛"],
+    "6": ["┏━╸", "┣━┓", "┗━┛"], "7": ["╺━┓", "  ┃", "  ╹"], "8": ["┏━┓", "┣━┫", "┗━┛"],
+    "9": ["┏━┓", "┗━┫", "┗━┛"], "-": ["   ", "╺━╸", "   "], "°": ["┏┓", "┗┛", "  "],
+}
+SUN = [["  \\ │ /  ", " ─ (◯) ─ ", "  / │ \\  "],
+       ["  · ' ·  ", " ' (◯) ' ", "  · ' ·  "]]
+CLOUDS = [["   .--.    ", " .(    ).  ", "(___.__)__)"],
+          ["    .-~~~-.    ", " .-(       )-. ", "(_____________)"],
+          ["  .-.   ", " (   ). ", "(___(__)"],
+          ["      _  _      ", "  .-(  )(  )-.  ", " (__ .  ___  __) ", "    `-'   `-'   "]]
+BOLT = ["\\", " \\", " /", "/", "\\", " \\"]
+
+
+def big(text):
+    rows = ["", "", ""]
+    for ch in text:
+        g = DIGITS.get(ch, DIGITS["-"])
+        for i in range(3):
+            rows[i] += g[i]
+    return rows
+
+
+def run_tui():
+    import tui_kit as K
+
+    class App(K.Base):
+        NAME = "skywatch"
+        REVEAL = "glitch"          # house look (stylebook picks, 2026-11-29)
+        IDLE = "glitch"
+        FONT_STYLE = "round"
+        BANNER_COLOR = "mono"
+        SPINNER = "|/-\\"
+        LOADER = "blocks"
+        SELECT = "arrow"
+        CHIPS = "trailing"
+        ENTRANCE = "flash"
+        MIN = (60, 18)
+        TICK = 70
+
+        def __init__(self, scr, plain):
+            super().__init__(scr, plain)
+            self.lat, self.lon, self.place = location()
+            self.data, self.err = cached(), None
+            self.loading = False
+            self.preview = -1           # index into PREVIEWS, -1 = live
+            self.warp = None            # (real start, sim start) while time-warping
+            self.panel = True
+            self.rng = random.Random(7)
+            self._flash = 0
+            self._next_bolt = time.time() + 3
+            self._shoot = None
+            self._next_shoot = time.time() + 6
+            self.refresh(force=False)
+
+        # ── data ──
+        def refresh(self, force=True):
+            if self.loading:
+                return
+            self.loading = True
+
+            def work():
+                d, e = weather(self.lat, self.lon, force)
+                self.data, self.err = d or self.data, e
+                self.loading = False
+                if force:
+                    self.say("offline: showing cached sky" if e else "sky refreshed", "yellow" if e else "green")
+            threading.Thread(target=work, daemon=True).start()
+
+        def sim_time(self):
+            t = now_local()
+            if self.warp:
+                real0, sim0 = self.warp
+                t = sim0 + dt.timedelta(minutes=(time.time() - real0) * 30)   # a day in 48 s
+            return t
+
+        def conditions(self):
+            """(code, cloud %, wind km/h, wind dir) for the scene."""
+            if self.preview >= 0:
+                _, code, cover, wind = PREVIEWS[self.preview]
+                return code, cover, wind, 315
+            cur = (self.data or {}).get("current") or {}
+            return (cur.get("weather_code", 1), cur.get("cloud_cover", 15),
+                    cur.get("wind_speed_10m", 8), cur.get("wind_direction_10m", 0))
+
+        # ── scene ──
+        def scene(self, y0, x0, h, w):
+            T = time.time()
+            sky = Sky(self.sim_time(), self.lat, self.lon)
+            code, cover, wind, wdir = self.conditions()
+            label, kind, inten = describe(code)
+            C = self.C
+            anim = 0 if self.plain else 1
+            # hills: the Port Hills ridgeline along the bottom
+            ridge = []
+            scale = 1 if h >= 16 else 0.6
+            for c in range(w):
+                v = (2.7 + 1.2 * math.sin(c * 0.045 + 0.8) + 0.6 * math.sin(c * 0.13 + 2.0)
+                     + 0.25 * math.sin(c * 0.37)) * scale
+                ridge.append(max(1.2, v))
+            top = [h - math.ceil(v - 0.02) for v in ridge]     # first hill row per column
+
+            def sky_put(r, c, s, a, solid=False):
+                lo, hi = (len(s) - len(s.lstrip()), len(s.rstrip())) if solid else (len(s), -1)
+                for i, ch in enumerate(s):
+                    cc = int(c) + i
+                    if (ch != " " or lo <= i < hi) and 0 <= r < h and 0 <= cc < w and r < top[cc]:
+                        self.put(y0 + r, x0 + cc, ch, a)
+
+            flash = T < self._flash
+            # stars + shooting stars
+            if sky.dark > 0.3:
+                srng = random.Random(42)
+                for _ in range(w * h // 18):
+                    c, r = srng.randrange(w), srng.randrange(max(1, h - 4))
+                    vis, ph = srng.random(), srng.uniform(0, 6.3)
+                    if vis > (sky.dark - 0.3) / 0.7 or srng.random() < cover / 110:
+                        continue
+                    b = 0.5 + 0.5 * math.sin(T * srng.uniform(0.7, 2.5) * anim + ph)
+                    ch, a = ("*", C["fg"] | curses.A_BOLD) if b > 0.85 else (("+", C["variant"]) if b > 0.45 else ("·", C["dim"]))
+                    sky_put(r, c, ch, a)
+                if anim and cover < 60 and sky.dark > 0.8:
+                    if self._shoot is None and T > self._next_shoot:
+                        self._shoot = (T, self.rng.uniform(0.1, 0.7) * w, self.rng.randrange(1, max(2, h // 3)))
+                    if self._shoot:
+                        t0, sx, sy = self._shoot
+                        p = (T - t0) / 0.9
+                        if p > 1:
+                            self._shoot, self._next_shoot = None, T + self.rng.uniform(8, 20)
+                        else:
+                            hx, hy = sx + p * w * 0.35, sy + p * 3
+                            for k, ch in enumerate("*━──··"):
+                                sky_put(int(hy - k * 0.1), hx - k * 1.5, ch, C["fg"] | curses.A_BOLD if k == 0 else C["dim"])
+            # sun / moon on their arc
+            base, arc = h - 3, max(3, h - 6)
+            f = max(0.0, min(1.0, sky.frac))
+            cx = f * (w - 1)
+            cy = int(round(base - math.sin(math.pi * f) * arc))
+            if sky.day:
+                for c in range(0, w, 4):
+                    ff = c / max(1, w - 1)
+                    ry = int(round(base - math.sin(math.pi * ff) * arc))
+                    if abs(c - cx) > 6:
+                        sky_put(ry, c, "·", C["dim"])
+                low = math.sin(math.pi * f) < 0.25
+                col = (C["error"] if low else C["primary"]) | curses.A_BOLD
+                art = SUN[int(T * 1.5 * anim) % 2]
+                for i, line in enumerate(art):
+                    sky_put(cy - 1 + i, int(cx) - 4, line, col)
+            else:
+                self.moon(sky_put, cy, cx, sky)
+            # clouds
+            n = int(round(cover / 100 * (w / 13)))
+            crng = random.Random(3)
+            speed = (0.4 + wind / 12) * anim
+            ccol = C["dim"] if kind in ("rain", "storm", "drizzle") or cover > 85 else C["variant"]
+            if flash:
+                ccol = C["fg"] | curses.A_BOLD
+            for i in range(n):
+                shape = CLOUDS[crng.randrange(len(CLOUDS))]
+                cw = len(shape[1])
+                r = crng.randrange(0, max(1, int(h * 0.45)))
+                off = crng.uniform(0, w + cw)
+                x = (off + T * speed * crng.uniform(0.6, 1.2)) % (w + cw) - cw
+                for j, line in enumerate(shape):
+                    sky_put(r + j, x, line, ccol, solid=True)   # solid: hides the sun and clouds behind
+            # precipitation
+            slant = min(1.5, wind / 30)
+            if kind in ("rain", "drizzle", "storm", "snow"):
+                prng = random.Random(9)
+                count = int(w * h * (0.015 + 0.06 * inten))
+                for _ in range(count):
+                    x0p, ph = prng.uniform(0, w), prng.uniform(0, h)
+                    if kind == "snow":
+                        yy = (ph + T * 2.5 * anim * prng.uniform(0.6, 1.2)) % h
+                        xx = x0p + math.sin(T * 1.3 + ph) * 1.5 + yy * slant * 0.4
+                        sky_put(int(yy), int(xx) % w, prng.choice("*·.*"), C["fg"])
+                    else:
+                        fall = 16 if kind != "drizzle" else 9
+                        yy = (ph + T * fall * anim * prng.uniform(0.8, 1.2)) % h
+                        xx = (x0p + yy * slant) % w
+                        ch = ("╲" if slant > 0.5 else "│") if kind != "drizzle" else prng.choice(".,'")
+                        sky_put(int(yy), int(xx), ch, C["secondary"] if not flash else C["fg"])
+            if kind == "storm" and anim:
+                if T > self._next_bolt:
+                    self._flash = T + 0.18
+                    self._bolt_x = self.rng.randrange(4, max(5, w - 4))
+                    self._next_bolt = T + self.rng.uniform(3, 8)
+                if flash:
+                    for i, seg in enumerate(BOLT * 2):
+                        sky_put(int(h * 0.3) + i, self._bolt_x + (i // 2) % 2, seg.strip() or "/", C["yellow"] | curses.A_BOLD)
+            if kind == "fog":
+                for r in range(h // 3, h):
+                    for c in range(w):
+                        v = math.sin(c * 0.3 + r * 1.7 + T * 0.8 * anim) + math.sin(c * 0.11 - T * 0.5 * anim)
+                        if v > 0.6:
+                            sky_put(r, c, "─" if v > 1.2 else "~", C["dim"])
+            # hills, with house lights after dark
+            hcol = C["dim"] if sky.dark > 0.5 else C["variant"]
+            if flash:
+                hcol = C["fg"]
+            blocks = " ▁▂▃▄▅▆▇█"
+            for c in range(w):
+                v = ridge[c]
+                frac = v - int(v)
+                for r in range(top[c], h):
+                    ch = "█"
+                    if r == top[c] and frac > 0.01:
+                        ch = blocks[max(1, min(8, int(frac * 8 + 0.5)))]
+                    self.put(y0 + r, x0 + c, ch, hcol)
+            if sky.dark > 0.4:
+                lrng = random.Random(11)
+                for _ in range(max(3, w // 5)):
+                    c = lrng.randrange(w)
+                    r = lrng.randrange(top[c] + 1, h) if top[c] + 1 < h else h - 1
+                    tw = math.sin(T * lrng.uniform(0.3, 1.1) * anim + lrng.uniform(0, 6))
+                    if tw > -0.7:
+                        self.put(y0 + r, x0 + c, "•" if tw > 0.6 else "·",
+                                 C["yellow"] | curses.A_REVERSE | (curses.A_BOLD if tw > 0.6 else 0))
+            # corner caption
+            cap = f" {sky.t:%H:%M} · {label}"
+            if self.preview >= 0:
+                cap += f" · preview: {PREVIEWS[self.preview][0]}"
+            if self.warp:
+                cap += " · time-warp ››"
+            self.put(y0, x0 + 1, cap + " ", self.chip() if (self.preview >= 0 or self.warp) else C["dim"])
+            return sky
+
+        def moon(self, sky_put, cy, cx, sky):
+            p = sky.moon
+            C = self.C
+            rows, cols = 3, 7
+            for i in range(rows):
+                y = -1 + (i + 0.5) * 2 / rows
+                hw = math.sqrt(max(0.0, 1 - y * y))
+                term = hw * math.cos(2 * math.pi * p)
+                for j in range(cols):
+                    x = -1 + (j + 0.5) * 2 / cols
+                    if abs(x) > hw + 0.05:
+                        continue
+                    xs = -x if sky.south else x      # southern sky: waxing lights the left
+                    lit = xs > term if p < 0.5 else xs < -term
+                    sky_put(cy - 1 + i, int(cx) - cols // 2 + j, "█" if lit else "░",
+                            (C["fg"] | curses.A_BOLD) if lit else C["dim"])
+
+        # ── side panel ──
+        def side(self, y, x, h, w):
+            C = self.C
+            self.box(y, x, h, w, C["dim"], "now")
+            iw = w - 4
+            ix = x + 2
+            yy = y + 1
+            d = self.data or {}
+            cur = d.get("current") or {}
+            t = now_local()
+            sky = Sky(t, self.lat, self.lon)
+
+            def line(text, attr=C["fg"]):
+                nonlocal yy
+                if yy < y + h - 1:
+                    self.put(yy, ix, K.fit(text, iw), attr)
+                yy += 1
+
+            if cur:
+                code = cur.get("weather_code", 0)
+                label, kind, _ = describe(code)
+                temp = round(cur.get("temperature_2m", 0))
+                g = glyph_for(code, sky.day, cur.get("cloud_cover"))
+                for i, r in enumerate(big(f"{temp}°")):
+                    self.put(yy + i, ix, r, C["primary"] | curses.A_BOLD)
+                self.put(yy + 1, ix + K.swidth(big(f"{temp}°")[0]) + 2, g, C["secondary"] | curses.A_BOLD)
+                yy += 4
+                line(label, C["secondary"] | curses.A_BOLD)
+                line(f"feels {round(cur.get('apparent_temperature', temp))}°  ·  humidity {cur.get('relative_humidity_2m', '?')}%", C["variant"])
+                wd, ws = cur.get("wind_direction_10m", 0), cur.get("wind_speed_10m", 0)
+                gust = cur.get("wind_gusts_10m")
+                line(f"{ARROWS[int((wd + 22.5) // 45) % 8]} {round(ws)} km/h {COMPASS[int((wd + 22.5) // 45) % 8]}"
+                     + (f", gusts {round(gust)}" if gust else ""), C["fg"])
+                note = wind_note(wd, ws)
+                if note:
+                    line(f"  {note}", C["tertiary"])
+            else:
+                spin = self.SPINNER[int(time.time() * 10) % len(self.SPINNER)]
+                line(f"{spin} fetching weather…" if self.loading else "no weather data yet", C["dim"])
+                if self.err:
+                    line(f"offline ({self.err})", C["yellow"])
+                line("the sky still works offline", C["dim"])
+            yy += 1
+            # sun
+            if sky.day:
+                line(f"  sunset  {sky.set:%H:%M}  in {fmt_dur((sky.set - t).total_seconds())}", C["primary"])
+                line(f"  up since {sky.rise:%H:%M}", C["dim"])
+                p = sky.frac
+            else:
+                line(f"  sunrise {sky.night_end:%H:%M}  in {fmt_dur((sky.night_end - t).total_seconds())}", C["primary"])
+                line(f"  down since {sky.night_start:%H:%M}", C["dim"])
+                p = sky.frac
+            bw = max(4, iw - 2)
+            k = int(p * bw)
+            if yy < y + h - 1:
+                self.put(yy, ix, "▕" + "━" * k, C["primary"] if sky.day else C["secondary"])
+                self.put(yy, ix + 1 + k, ("◯" if sky.day else moon_glyph(sky.moon)) + "─" * max(0, bw - k - 1) + "▏", C["dim"])
+            yy += 1
+            lit = round(50 * (1 - math.cos(2 * math.pi * sky.moon)))
+            line(f"{moon_glyph(sky.moon)} {moon_name(sky.moon)}, {lit}% lit", C["variant"])
+            yy += 1
+            # next 24 h
+            temps = hourly_from_now(d, "temperature_2m")
+            rain = hourly_from_now(d, "precipitation_probability")
+            if temps:
+                lo, hi = min(temps), max(temps)
+                spark = "".join(K.SPARK[1 + int((v - lo) / max(0.1, hi - lo) * 7)] for v in temps[:iw - 9])
+                line("next 24 h", C["dim"])
+                if yy < y + h - 1:
+                    self.put(yy, ix, spark, C["primary"])
+                    self.put(yy, ix + len(spark) + 1, f"{round(lo)}-{round(hi)}°", C["dim"])
+                yy += 1
+            if rain:
+                spark = "".join(K.SPARK[min(8, int(v / 100 * 8))] or " " for v in rain[:iw - 9])
+                if yy < y + h - 1:
+                    self.put(yy, ix, spark.replace(" ", "▁"), C["secondary"])
+                    self.put(yy, ix + len(spark) + 1, f"rain {max(rain)}%", C["dim"])
+                yy += 1
+            try:
+                dd = d["daily"]
+                yy += 1
+                for i in range(1, min(4, len(dd["time"]))):
+                    day = dt.date.fromisoformat(dd["time"][i]).strftime("%a").lower()
+                    g = glyph_for(dd["weather_code"][i], True)
+                    if yy < y + h - 1:
+                        self.put(yy, ix, f"{day} ", C["variant"])
+                        self.put(yy, ix + 4, g, C["secondary"])
+                        self.put(yy, ix + 7, f"{round(dd['temperature_2m_max'][i]):>3}° {round(dd['temperature_2m_min'][i]):>3}°", C["fg"])
+                        self.put(yy, ix + 17, f"{dd['precipitation_probability_max'][i] or 0:>3}%", C["dim"])
+                    yy += 1
+            except (KeyError, TypeError, ValueError, IndexError):
+                pass
+            if d.get("_fetched") and y + h - 2 > yy:
+                self.put(y + h - 2, ix, K.fit(f"updated {K.ago(d['_fetched'])}" + (" · offline" if self.err else ""), iw), C["dim"])
+
+        def draw(self):
+            fr = self.frame()
+            if not fr:
+                return
+            H, W = fr
+            self.banner(0, 2)
+            bx = self.banner_w + 5
+            t = now_local()
+            self.put(0, bx, f"{self.place} · {t:%a %d %b}".lower(), self.C["fg"] | curses.A_BOLD)
+            self.put(1, bx, f"{abs(self.lat):.2f}°{'S' if self.lat < 0 else 'N'} {abs(self.lon):.2f}°{'E' if self.lon >= 0 else 'W'}"
+                     + ("  · fetching…" if self.loading else ""), self.C["dim"])
+            top, bottom = 4, H - 3
+            pw = 38 if self.panel and W >= 96 else 0
+            sw = W - 2 - (pw + 1 if pw else 0)
+            self.box(top - 1, 0, bottom - top + 2, sw + 2, self.C["dim"], None, fill=False)
+            self.scene(top, 1, bottom - top, sw)
+            if pw:
+                self.side(top - 1, W - pw, bottom - top + 2, pw)
+            self.footer([("w", "weather"), ("t", "time-warp"), ("p", "panel"), ("r", "refresh"), ("q", "quit")], H, W)
+            self.show()
+
+        def run(self):
+            self.intro(ready=lambda: not self.loading or self.data is not None, minimum=0.7, text="reading the sky…")
+            while True:
+                self.draw()
+                ch = self.key()
+                if ch is None or ch == curses.KEY_RESIZE:
+                    continue
+                if ch in ("\x1b", "q", "\x03"):
+                    return None
+                if ch == "w":
+                    self.preview = self.preview + 1 if self.preview + 1 < len(PREVIEWS) else -1
+                    self.say("live weather" if self.preview < 0 else f"preview: {PREVIEWS[self.preview][0]}", "secondary")
+                elif ch == "W":
+                    self.preview = -1
+                elif ch == "t":
+                    self.warp = None if self.warp else (time.time(), now_local())
+                    self.say("time-warp on: a day in 48 s" if self.warp else "back to now", "secondary")
+                elif ch == "p":
+                    self.panel = not self.panel
+                elif ch == "r":
+                    self.refresh(force=True)
+
+    return K.main(App, "A live ASCII sky from real local weather.")
+
+
+if __name__ == "__main__":
+    if "--bar" in sys.argv[1:]:
+        sys.exit(bar())
+    sys.exit(run_tui())

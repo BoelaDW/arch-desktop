@@ -16,4 +16,4 @@ networkmanager bluez bluez-utils blueman
 # files
 nautilus gvfs-mtp xdg-utils 7zip unzip wget
 # scripts (theme, liftoff, toolbox, sweep...) and the AUR helper
-python python-pillow uv git github-cli base-devel pciutils
+python python-pillow python-gobject python-cairo gtk4 uv git github-cli base-devel pciutils

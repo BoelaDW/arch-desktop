@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""
+keymap - keybind cheatsheet (SUPER+K), read live from ~/.config/hypr/hyprland.lua.
+
+  keymap            the cheatsheet (tui-float keymap opens it floating)
+  keymap --plain    no animations
+  keymap --list     print every bind and exit
+
+Every hl.bind(...) is parsed straight from the config, so it can't drift. A
+trailing `-- comment` on a bind line is its label; others get one made from the
+action. A keyboard map lights up the keys that do something with SUPER.
+Type to search; ⏎ closes the sheet and performs the selected bind.
+"""
+import curses
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K
+
+CONF = os.path.expanduser("~/.config/hypr/hyprland.lua")
+BIND = re.compile(r'hl\.bind\((?P<key>.+?),\s*(?P<act>hl\.dsp\..*?)\)\s*(?P<opts>,\s*\{[^}]*\}\s*\))?'
+                  r'\s*(?:--\s*(?P<note>.*))?$')
+LOCAL = re.compile(r'^\s*local\s+(\w+)\s*=\s*"([^"]*)"')
+CATS = ["apps & menus", "windows", "workspaces", "mouse", "media & hardware"]
+CAT_COL = {"apps & menus": "primary", "windows": "secondary", "workspaces": "tertiary",
+           "mouse": "yellow", "media & hardware": "green"}
+KEYROWS = ["1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"]
+NICE = {"RETURN": "⏎ Return", "SPACE": "Space", "left": "←", "right": "→", "up": "↑", "down": "↓",
+        "mouse:272": "left drag", "mouse:273": "right drag", "mouse_down": "wheel ↓",
+        "mouse_up": "wheel ↑", "Print": "PrtSc"}
+
+
+class Bind:
+    __slots__ = ("mods", "key", "act", "label", "cat", "line", "cmd", "noted")
+
+    @property
+    def combo(self):
+        return " + ".join(self.mods + [nice_key(self.key)])
+
+
+def describe(act, locals_):
+    """Readable label for a bind without a `-- comment`."""
+    m = re.match(r'hl\.dsp\.exec_cmd\((.*)\)$', act)
+    if m:
+        cmd = lua_string(m.group(1), locals_)
+        word = cmd.split()[0] if cmd.split() else cmd
+        base = os.path.basename(word)
+        if base in ("wpctl", "pamixer"):
+            if "set-mute" in cmd or " -t" in cmd:
+                return "mute " + ("microphone" if "SOURCE" in cmd else "audio")
+            return "volume " + ("up" if "+" in cmd else "down")
+        if base == "brightnessctl":
+            return "brightness " + ("up" if "+" in cmd else "down")
+        if base == "playerctl":
+            return {"next": "next track", "previous": "previous track"}.get(cmd.split()[-1], "play / pause")
+        if base == "kitty" and "-e" in cmd.split():
+            return os.path.basename(cmd.split()[cmd.split().index("-e") + 1])
+        return base
+    rules = [
+        (r'window\.close', "close window"),
+        (r'window\.float', "toggle floating"),
+        (r'window\.pseudo', "pseudo-tile"),
+        (r'window\.fullscreen', "fullscreen"),
+        (r'window\.drag', "move window"),
+        (r'window\.resize', "resize window"),
+        (r'layout\("togglesplit"\)', "toggle split"),
+        (r'focus\(\{\s*direction\s*=\s*"(\w+)"', r"focus \1"),
+        (r'window\.move\(\{\s*direction\s*=\s*"(\w+)"', r"move window \1"),
+        (r'focus\(\{\s*workspace\s*=\s*"e\+1"', "next workspace"),
+        (r'focus\(\{\s*workspace\s*=\s*"e-1"', "previous workspace"),
+        (r'focus\(\{\s*workspace\s*=\s*(\w+)', r"go to workspace \1"),
+        (r'window\.move\(\{\s*workspace\s*=\s*"special:(\w+)"', r"send window to \1"),
+        (r'window\.move\(\{\s*workspace\s*=\s*(\w+)', r"send window to workspace \1"),
+        (r'toggle_special\("(\w+)"\)', r"show / hide \1"),
+        (r'exit\(\)', "log out"),
+    ]
+    for pat, rep in rules:
+        mm = re.search(pat, act)
+        if mm:
+            return mm.expand(rep)
+    return act.removeprefix("hl.dsp.")
+
+
+def balanced(line, start):
+    """hl.dsp.something(...) from start to its matching ')' (strings respected)."""
+    depth, q = 0, None
+    for j in range(start, len(line)):
+        c = line[j]
+        if q:
+            if c == "\\":
+                continue
+            if c == q:
+                q = None
+        elif c in "\"'":
+            q = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return line[start:j + 1]
+    return line[start:]
+
+
+def nice_key(k):
+    if k.startswith("XF86"):
+        return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", k[4:]).replace("Mon ", "Screen ")
+    return NICE.get(k, k)
+
+
+def lua_string(expr, locals_):
+    """Evaluate the simple Lua string expressions used in binds ("a" .. os.getenv("HOME") .. var)."""
+    out = []
+    for part in re.split(r'\s*\.\.\s*', expr.strip()):
+        if part.startswith('"') and part.endswith('"'):
+            out.append(part[1:-1])
+        elif re.match(r'os\.getenv\("(\w+)"\)', part):
+            out.append(os.environ.get(re.match(r'os\.getenv\("(\w+)"\)', part).group(1), ""))
+        elif part in locals_:
+            out.append(locals_[part])
+        else:
+            out.append(part)
+    return os.path.expanduser("".join(out))
+
+
+def parse(path=CONF):
+    binds, locals_ = [], {}
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return None
+    loop = None
+    for n, raw in enumerate(lines, 1):
+        line = raw.strip()
+        m = LOCAL.match(raw)
+        if m:
+            locals_[m.group(1)] = m.group(2)
+        lm = re.match(r'for\s+(\w+)\s*=\s*(\d+)\s*,\s*(\d+)\s+do', line)
+        if lm:
+            loop = (lm.group(1), int(lm.group(2)), int(lm.group(3)))
+            continue
+        if loop and line == "end":
+            loop = None
+            continue
+        if line.startswith("--"):
+            continue
+        m = BIND.search(line)
+        if not m:
+            continue
+        variants = [None]
+        if loop and ".. key" in m["key"]:
+            variants = list(range(loop[1], loop[2] + 1))
+        full_act = balanced(line, line.index(m["act"]))
+        for i in variants:
+            key_expr, act = m["key"], full_act
+            if i is not None:
+                key_expr = key_expr.replace(".. key", f'.. "{i % 10}"')
+                act = re.sub(rf'\b{loop[0]}\b(?=\s*\}})', str(i), act)
+            b = Bind()
+            combo = lua_string(key_expr.replace("mainMod", '"SUPER"'), locals_)
+            parts = [p.strip() for p in combo.split("+")]
+            b.mods = [p for p in parts[:-1] if p]
+            b.key = parts[-1]
+            b.act = act
+            b.noted = bool(m["note"])
+            b.label = m["note"] or describe(act, locals_)
+            if i is not None and m["note"]:
+                b.label = f"{m['note']} {i}"
+            b.line = n
+            em = re.match(r'hl\.dsp\.exec_cmd\((.*)\)$', act)
+            b.cmd = lua_string(em.group(1), locals_) if em else ""
+            if b.key.startswith("XF86"):
+                b.cat = "media & hardware"
+            elif b.key.startswith("mouse:"):
+                b.cat = "mouse"
+            elif "workspace" in act or b.key.startswith("mouse_"):
+                b.cat = "workspaces"
+            elif em:
+                b.cat = "apps & menus"
+            else:
+                b.cat = "windows"
+            binds.append(b)
+    binds.sort(key=lambda b: (CATS.index(b.cat), b.mods != ["SUPER"], b.key if len(b.key) > 1 else " " + b.key))
+    return binds
+
+
+class App(K.Base):
+    NAME = "keymap"
+    REVEAL = "glitch"          # stylebook picks (2026-11-29)
+    IDLE = "glitch"
+    FONT_STYLE = "round"
+    BANNER_COLOR = "mono"
+    SPINNER = "|/-\\"
+    LOADER = "blocks"
+    SELECT = "arrow"
+    CHIPS = "trailing"
+    ENTRANCE = "flash"
+    MIN = (90, 22)
+
+    def __init__(self, scr, plain):
+        super().__init__(scr, plain)
+        self.binds = parse() or []
+        self.query = ""
+        self.sel = self.top = 0
+        self.lit_t = time.time()
+
+    def visible(self):
+        q = self.query.lower().split()
+        out = []
+        for b in self.binds:
+            hay = f"{b.combo} {b.label} {b.cat} {b.cmd}".lower()
+            if all(w in hay for w in q):
+                out.append(b)
+        return out
+
+    # ── keyboard ─────────────────────────────────────────────────────────
+    def keyboard(self, y, x, cur):
+        sup = {b.key.upper() for b in self.binds if b.mods == ["SUPER"]}
+        shf = {b.key.upper() for b in self.binds if b.mods == ["SUPER", "SHIFT"]}
+        want = cur.key.upper() if cur else None
+        for r, row in enumerate(KEYROWS):
+            for c, k in enumerate(row):
+                kx = x + r * 2 + c * 4
+                if k == want:
+                    a = self.chip()
+                elif k in sup:
+                    a = self.C["primary"] | curses.A_BOLD
+                elif k in shf:
+                    a = self.C["tertiary"]
+                else:
+                    a = self.C["dim"]
+                self.put(y + r, kx, f"[{k}]", a)
+                if k in shf and k != want:
+                    self.put(y + r, kx + 3, "⁺", self.C["tertiary"])
+        sp = "[      space      ]"
+        sx = x + 10
+        a = self.chip() if want == "SPACE" else (self.C["primary"] | curses.A_BOLD if "SPACE" in sup else self.C["dim"])
+        self.put(y + 4, sx, sp, a)
+        ret = "[ ⏎ ]"
+        a = self.chip() if want == "RETURN" else (self.C["primary"] | curses.A_BOLD if "RETURN" in sup else self.C["dim"])
+        self.put(y + 2, x + 2 * 2 + 9 * 4 + 1, ret, a)
+        arrows = {"UP": (0, 4), "LEFT": (1, 0), "DOWN": (1, 4), "RIGHT": (1, 8)}
+        ax = x + 2 * 3 + 7 * 4 + 2
+        for k, (dy, dx) in arrows.items():
+            a = self.chip() if want == k else (self.C["secondary"] if k in sup else self.C["dim"])
+            self.put(y + 3 + dy, ax + dx, "[" + NICE[k.lower()] + "]", a)
+
+    # ── drawing ──────────────────────────────────────────────────────────
+    def draw(self):
+        fr = self.frame()
+        if not fr:
+            return []
+        H, W = fr
+        self.banner(0, 2)
+        bx = self.banner_w + 5
+        self.put(0, bx, f"{len(self.binds)}", self.C["primary"] | curses.A_BOLD)
+        self.put(0, bx + len(str(len(self.binds))) + 1, "binds in hyprland.lua", self.C["dim"])
+        self.put(1, bx, "[K] SUPER   [K]⁺ SUPER+SHIFT", self.C["dim"])
+        self.put(1, bx, "[K]", self.C["primary"] | curses.A_BOLD)
+        self.put(1, bx + 12, "[K]", self.C["tertiary"])
+
+        blink = "▏" if self.plain or int(time.time() * 2) % 2 else " "
+        self.put(4, 2, "❯ ", self.C["primary"] | curses.A_BOLD)
+        if self.query:
+            self.put(4, 4, self.query + blink, self.C["fg"] | curses.A_BOLD)
+        else:
+            self.put(4, 4, blink + "type to search binds…", self.C["dim"])
+        vis = self.visible()
+        self.put(5, 0, "─" * W, self.C["dim"])
+
+        lw = max(44, W - 52)
+        rows = H - 8
+        # rows include category headers
+        items = []
+        last = None
+        for b in vis:
+            if b.cat != last:
+                items.append(b.cat)
+                last = b.cat
+            items.append(b)
+        sel_idx = [i for i, it in enumerate(items) if not isinstance(it, str)]
+        self.sel = max(0, min(self.sel, len(sel_idx) - 1)) if sel_idx else 0
+        cur_i = sel_idx[self.sel] if sel_idx else 0
+        if cur_i < self.top:
+            self.top = max(0, cur_i - 1)
+        if cur_i >= self.top + rows:
+            self.top = cur_i - rows + 1
+        cur = items[cur_i] if sel_idx else None
+        for r, it in enumerate(items[self.top:self.top + rows]):
+            if not self.rowin(r):
+                continue
+            y = 6 + r
+            if isinstance(it, str):
+                self.put(y, 2, f"{it}", self.C[CAT_COL[it]] | curses.A_BOLD)
+                self.put(y, 3 + len(it), "─" * (lw - len(it) - 4), self.C["dim"])
+                continue
+            on = it is cur
+            self.rowfill(y, 1, lw - 1, on)
+            self.rowmark(y, 1, on)
+            combo = it.combo
+            x = 3
+            for j, part in enumerate(combo.split(" + ")):
+                if j:
+                    self.put(y, x, "+", self.rowattr(self.C["dim"], on))
+                    x += 2
+                self.put(y, x, part, self.rowattr((self.C["fg"] | curses.A_BOLD) if j == len(combo.split(" + ")) - 1
+                                             else self.C["variant"], on))
+                x += K.swidth(part) + 1
+            self.put(y, 30, K.fit(it.label, lw - 31), self.rowattr(self.C["fg"] if it.noted else self.C["variant"], on))
+        if not vis:
+            self.put(8, 6, f"(·_·)  no bind matches “{self.query}”", self.C["dim"])
+        for y in range(6, H - 2):
+            self.put(y, lw + 1, "│", self.C["dim"])
+        px = lw + 4
+        self.keyboard(6, px, cur)
+        if cur:
+            y = 13
+            self.put(y, px, K.fit(cur.label, W - px - 2), self.C[CAT_COL[cur.cat]] | curses.A_BOLD)
+            self.put(y + 1, px, cur.combo, self.C["fg"])
+            if cur.cmd:
+                self.put(y + 3, px, "runs", self.C["dim"])
+                for i, ln in enumerate(K.wrap(cur.cmd.replace(os.path.expanduser("~"), "~"), W - px - 3)[:4]):
+                    self.put(y + 4 + i, px, ln, self.C["variant"])
+            else:
+                self.put(y + 3, px, "does", self.C["dim"])
+                for i, ln in enumerate(K.wrap(cur.act.removeprefix("hl.dsp."), W - px - 3)[:4]):
+                    self.put(y + 4 + i, px, ln, self.C["variant"])
+            self.put(H - 3, px, f"hyprland.lua line {cur.line}", self.C["dim"])
+        self.footer([("⏎", "do it"), ("↑↓", "move"), ("^e", "edit config"), ("esc", "clear/quit")], H, W)
+        self.show()
+        return [it for it in items if not isinstance(it, str)]
+
+    def perform(self, b):
+        if b.key.startswith("mouse"):
+            self.say("that one's a mouse gesture — try it with the mouse", "yellow")
+            return None
+        act = b.act
+        if b.cmd:
+            act = f'hl.dsp.exec_cmd({lua_quote(b.cmd)})'
+        # after this window closes, so window binds act on the window you were in
+        cmd = f"sleep 0.35; hyprctl dispatch {sh_quote(act)}"
+
+        def after():
+            subprocess.Popen(["sh", "-c", cmd], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return 0
+        return after
+
+    def run(self):
+        word = "SUPER"
+
+        def typing(y, W, t):     # someone typing on a little key row
+            keys = "QWERTYUIOP"
+            hit = keys.index(word[int(t * 9) % len(word)]) if word[int(t * 9) % len(word)] in keys else -1
+            x0 = (W - len(keys) * 4) // 2
+            for i, k in enumerate(keys):
+                a = self.chip() if i == hit and int(t * 18) % 2 == 0 else self.C["dim"]
+                self.put(y + 1, x0 + i * 4, f"[{k}]", a)
+        self.intro(extra=typing, minimum=0.75, text=f"reading {len(self.binds)} binds…")
+        while True:
+            vis = self.draw()
+            ch = self.key()
+            if ch is None:
+                continue
+            cur = vis[self.sel] if vis else None
+            if ch == curses.KEY_RESIZE:
+                self.wipe()
+            elif ch == "\x03":
+                return None
+            elif ch == "\x1b":
+                if self.query:
+                    self.query, self.sel, self.top = "", 0, 0
+                else:
+                    return None
+            elif ch in ("\n", "\r", curses.KEY_ENTER) and cur:
+                r = self.perform(cur)
+                if r:
+                    return r
+            elif ch in (curses.KEY_DOWN, "\x0e"):
+                self.sel += 1
+            elif ch in (curses.KEY_UP, "\x10"):
+                self.sel = max(0, self.sel - 1)
+                if self.sel == 0:
+                    self.top = 0
+            elif ch == curses.KEY_NPAGE:
+                self.sel += 10
+            elif ch == curses.KEY_PPAGE:
+                self.sel = max(0, self.sel - 10)
+            elif ch == curses.KEY_HOME:
+                self.sel = self.top = 0
+            elif ch == curses.KEY_END:
+                self.sel = len(vis) - 1
+            elif ch == "\x05":
+                line = cur.line if cur else 1
+                editor = os.environ.get("EDITOR", "nvim")
+                curses.def_prog_mode()
+                curses.endwin()
+                subprocess.run([editor, f"+{line}", CONF])
+                curses.reset_prog_mode()
+                self.wipe()
+                self.binds = parse() or []
+            elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                self.query = self.query[:-1]
+                self.sel = self.top = 0
+            elif ch == "\x15":
+                self.query, self.sel, self.top = "", 0, 0
+            elif isinstance(ch, str) and ch.isprintable():
+                self.query += ch
+                self.sel = self.top = 0
+
+
+def lua_quote(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def sh_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def list_mode(_a):
+    bs = parse()
+    if bs is None:
+        print(f"can't read {CONF}", file=sys.stderr)
+        return 1
+    cat = None
+    for b in bs:
+        if b.cat != cat:
+            print(f"\n{b.cat}")
+            cat = b.cat
+        print(f"  {b.combo:<26} {b.label}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(K.main(App, "Keybind cheatsheet read from hyprland.lua.", list_fn=list_mode))

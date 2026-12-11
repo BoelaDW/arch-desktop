@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""stylebook - browse every banner effect, spinner, loader, border and more, and pick looks for each TUI.
+
+Picks are saved to ~/.local/state/stylebook/picks.txt (and .json); tell Claude
+"apply my stylebook picks" and they get wired into the tools.
+"""
+import curses
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K  # noqa: E402
+import tui_fx as FX  # noqa: E402
+
+STATE = os.environ.get("STYLEBOOK_DIR") or os.path.expanduser("~/.local/state/stylebook")
+PICKS_JSON = os.path.join(STATE, "picks.json")
+PICKS_TXT = os.path.join(STATE, "picks.txt")
+BIN = os.path.expanduser("~/.local/bin")
+ALL = "*"
+
+# (key, what it is, loading text, mock rows)
+TOOLS = [
+    (ALL, "every tool", "loading…",
+     ["first thing in the list", "second thing", "a third, longer thing to look at",
+      "fourth", "and a fifth one"]),
+    ("airwave", "network manager", "scanning networks…",
+     ["HomeNet-5G          ▂▄▆█  wpa2   connected", "HomeNet              ▂▄▆_  wpa2",
+      "Cafe Guest           ▂▄__  open", "Spark-8F21            ▂___  wpa3",
+      "printer-direct       ▂▄▆_  wpa2"]),
+    ("lightsout", "power menu", "turning things off…",
+     ["  lock", "  suspend", "  log out", "  reboot", "  power off"]),
+    ("pasteboard", "clipboard", "reading history…",
+     ["git push origin main", "#7aa2f7", "https://example.com/some/long/link", "[image 1920×1080 png]",
+      "the quick brown fox"]),
+    ("keymap", "keybinds", "reading binds…",
+     ["SUPER + SPACE        app launcher", "SUPER + N            network (airwave)",
+      "SUPER + K            this keymap", "SUPER + M            power menu", "SUPER + SHIFT + V    clipboard"]),
+    ("bluewave", "bluetooth", "scanning for devices…",
+     ["  Headphones          connected   80%", "  Controller          paired",
+      "  Keyboard            paired      55%", "  Speaker             nearby  -62 dBm",
+      "  Phone               nearby  -71 dBm"]),
+    ("palette", "theme picker", "applying theme…",
+     ["████ tokyo-night", "████ catppuccin", "████ starry-night", "████ great-wave", "████ hackerman"]),
+    ("inkwell", "writing", "opening drafts…",
+     ["2026-11-29 robot build log.md     812 words", "2026-11-27 pitch draft.md         340 words",
+      "notes.md                          95 words", "2026-11-20 ideas.md               1.2k words",
+      "untitled.md                       0 words"]),
+]
+TOOL_KEYS = [t[0] for t in TOOLS]
+CAT = FX.catalogue()                       # (key, title, attr, [(name, desc)])
+CATKEYS = [c[0] for c in CAT]
+DEFAULTS = {"reveal": "decrypt", "idle": "none", "font": "future", "colour": "gradient", "spinner": "braille",
+            "loader": "own", "border": "theme", "select": "surface", "chips": "chip", "entrance": "none"}
+SAMPLE_KEYS = [("⏎", "open"), ("/", "search"), ("^d", "delete"), ("?", "help"), ("q", "quit")]
+
+
+def tool_now(tool):
+    """What a tool uses today, read from its source ({cat: name}) plus its banner text."""
+    looks, name = dict(DEFAULTS), tool
+    if tool == ALL:
+        return looks, "every tool"
+    try:
+        src = open(os.path.join(BIN, tool)).read()
+    except OSError:
+        return looks, tool
+    m = re.search(r'^\s{4}NAME\s*=\s*"([^"]*)"', src, re.M)
+    name = m.group(1) if m else tool
+    for key, _, attr, opts in CAT:
+        m = re.search(rf'^\s{{4}}{attr}\s*=\s*"([^"]*)"', src, re.M)
+        if not m:
+            continue
+        v = m.group(1)
+        if key == "spinner":
+            v = next((n for n, (_, f) in FX.SPINNERS.items() if f == v), "own")
+        looks[key] = v
+    return looks, name
+
+
+def load_picks():
+    try:
+        with open(PICKS_JSON) as f:
+            d = json.load(f)
+        return {t: dict(d.get(t, {})) for t in TOOL_KEYS}
+    except (OSError, ValueError):
+        return {t: {} for t in TOOL_KEYS}
+
+
+def export_text(picks):
+    out = [f"stylebook picks · {time.strftime('%Y-%m-%d %H:%M')}",
+           'tell Claude: "apply my stylebook picks" (unlisted = keep what it has)', ""]
+    any_ = False
+    for key, what, _, _ in TOOLS:
+        p = picks.get(key) or {}
+        if not p:
+            continue
+        any_ = True
+        label = "every tool" if key == ALL else key
+        out.append(f"{label:<12} " + "  ".join(f"{c}={p[c]}" for c in CATKEYS if c in p))
+    if not any_:
+        out.append("(nothing picked yet)")
+    return "\n".join(out) + "\n"
+
+
+class Preview(K.Base):
+    """A pretend tool screen that borrows the host's curses screen and colours."""
+    def __init__(self, host):
+        for k in ("scr", "plain", "C", "T", "img"):
+            setattr(self, k, getattr(host, k))
+        self._modal, self.msg, self._ox = 0, None, 0
+        self._born = time.time()
+        self.NAME, self.FONT_STYLE = "x", None
+        self.set_banner()
+
+    def put(self, y, x, s, attr=0):
+        K.Base.put(self, y, x + self._ox, s, attr)
+
+
+class App(K.Base):
+    NAME = "stylebook"
+    IDLE = "comet"
+    MIN = (100, 30)
+    TICK = 40
+
+    def __init__(self, scr, plain=False):
+        # a different entrance every launch: it's a catalogue, after all
+        self.REVEAL = random.choice(list(FX.REVEALS_BUILTIN) + list(FX.REVEALS))
+        self.LOADER = random.choice([n for n, (_, f) in FX.LOADERS.items() if callable(f)])
+        super().__init__(scr, plain)
+        self.picks = load_picks()
+        self.now = {t: tool_now(t) for t in TOOL_KEYS}
+        self.tool = 0
+        self.cat = 0
+        self.sel = 0
+        self.top = 0
+        self.prev = Preview(self)
+        self.bstart = self.lstart = time.time()
+        self.jump()
+
+    # ── state helpers ────────────────────────────────────────────────────
+    @property
+    def tkey(self):
+        return TOOL_KEYS[self.tool]
+
+    @property
+    def opts(self):
+        return CAT[self.cat][3]
+
+    def effective(self, tool, cat):
+        return (self.picks[tool].get(cat) or self.picks[ALL].get(cat) or self.now[tool][0][cat])
+
+    def jump(self):
+        """Put the cursor on what the current tool would use in this category."""
+        cur = self.effective(self.tkey, CATKEYS[self.cat])
+        names = [n for n, _ in self.opts]
+        self.sel = names.index(cur) if cur in names else 0
+        self.top = max(0, self.sel - 5)
+        self.bstart = time.time()
+
+    def save(self):
+        os.makedirs(STATE, exist_ok=True)
+        clean = {t: p for t, p in self.picks.items() if p}
+        with open(PICKS_JSON + ".tmp", "w") as f:
+            json.dump(clean, f, indent=2)
+        os.replace(PICKS_JSON + ".tmp", PICKS_JSON)
+        with open(PICKS_TXT, "w") as f:
+            f.write(export_text(self.picks))
+
+    def pick(self, tool):
+        cat = CATKEYS[self.cat]
+        name = self.opts[self.sel][0]
+        p = self.picks[tool]
+        label = "every tool" if tool == ALL else tool
+        if p.get(cat) == name:
+            del p[cat]
+            self.say(f"unpicked {cat} for {label}", "yellow")
+        else:
+            p[cat] = name
+            self.say(f"{label}: {cat} = {name}", "green")
+        self.save()
+
+    # ── drawing ──────────────────────────────────────────────────────────
+    def summary(self, tool):
+        p = self.picks[tool]
+        return "  ".join(f"{c}={p[c]}" for c in CATKEYS if c in p)
+
+    def tabs(self, y, x, items, cur, W):
+        for i, s in enumerate(items):
+            w = K.swidth(s) + 2
+            if x + w >= W:
+                break
+            self.put(y, x, f" {s} ", self.chip() if i == cur else self.C["dim"])
+            x += w + 1
+
+    def draw(self):
+        fr = self.frame()
+        if not fr:
+            return
+        H, W = fr
+        now = time.time()
+        self.banner(1, 2)
+        bx = self.banner_w + 6
+        self.put(1, bx, "pick looks for each tool · I'll wire them in", self.C["variant"])
+        n = sum(len(c[3]) for c in CAT)
+        tname = self.T.name if self.T and self.T.name else "current theme"
+        self.put(2, bx, f"{n} looks in {len(CAT)} drawers · shown in {tname}", self.C["dim"])
+        self.put(3, bx, f"saved to {PICKS_TXT.replace(os.path.expanduser('~'), '~')}", self.C["dim"])
+
+        self.put(5, 2, "tool", self.C["dim"])
+        self.tabs(5, 8, [t[1] if t[0] == ALL else t[0] for t in TOOLS], self.tool, W)
+        self.put(6, 2, "look", self.C["dim"])
+        self.tabs(6, 8, [c[1] for c in CAT], self.cat, W)
+
+        top, bot = 8, H - 5
+        LW = min(46, W // 3 + 4)
+        self.draw_list(top, 2, bot - top, LW)
+        self.draw_preview(top, LW + 4, bot - top, W - LW - 6, now)
+
+        self.put(H - 4, 2, "this tool ", self.C["dim"])
+        s = self.summary(self.tkey) if self.tkey != ALL else ""
+        self.put(H - 4, 13, s or ("—" if self.tkey == ALL else "no picks yet · space picks"),
+                 self.C["primary"] if s else self.C["dim"])
+        self.put(H - 3, 2, "every tool", self.C["dim"])
+        s = self.summary(ALL)
+        self.put(H - 3, 13, s or "no picks yet · a picks for all of them",
+                 self.C["secondary"] if s else self.C["dim"])
+        self.footer([("←→", "drawer"), ("↑↓", "browse"), ("space", "pick"), ("a", "all tools"),
+                     ("[ ]", "tool"), ("x", "unpick"), ("s", "surprise"), ("r", "replay"),
+                     ("y", "copy"), ("?", "help"), ("q", "quit")], H, W)
+        self.show()
+
+    def draw_list(self, y, x, h, w):
+        opts = self.opts
+        cat = CATKEYS[self.cat]
+        rows = h
+        self.sel, self.top = self.clamp(self.sel, self.top, len(opts), rows)
+        mine = self.picks[self.tkey].get(cat)
+        everyone = self.picks[ALL].get(cat)
+        today = self.now[self.tkey][0][cat]
+        for i, (name, desc) in enumerate(opts[self.top:self.top + rows]):
+            idx = self.top + i
+            on = idx == self.sel
+            yy = y + i
+            mark, ma = " ", self.C["dim"]
+            if name == mine:
+                mark, ma = "●", self.C["primary"] | curses.A_BOLD
+            elif name == everyone:
+                mark, ma = "◆", self.C["secondary"] | curses.A_BOLD
+            tagged = name == today and self.tkey != ALL
+            line = K.fit(f"{name:<11} {desc}", w - (7 if tagged else 2))
+            self.put(yy, x, mark, ma)
+            self.put(yy, x + 2, line + " " * (w - 2 - K.swidth(line)), self.hl(self.C["fg"] if on else self.C["variant"], on))
+            self.put(yy, x + 2, K.fit(name, 11), self.hl(self.C["fg"] | curses.A_BOLD, on) if on else self.C["fg"])
+            if tagged:
+                self.put(yy, x + w - 4, " now", self.hl(self.C["tertiary"], on))
+        if len(opts) > rows:
+            self.put(y + h - 1, x + w - 8, f" {self.sel + 1}/{len(opts)} ", self.C["dim"])
+
+    def draw_preview(self, y, x, h, w, now):
+        P = self.prev
+        cat = CATKEYS[self.cat]
+        opt = self.opts[self.sel][0]
+        tool = self.tkey
+        look = {c: self.effective(tool, c) for c in CATKEYS}
+        look[cat] = opt
+        name = self.now[tool][1]
+        if P.NAME != name or P.FONT_STYLE != look["font"]:
+            P.set_banner(name, look["font"])
+        P.REVEAL = look["reveal"]
+        P.IDLE = None if look["idle"] == "none" else look["idle"]
+        P.BANNER_COLOR = look["colour"]
+        P.BORDER = look["border"]
+        P.SELECT = look["select"]
+        P.CHIPS = look["chips"]
+        P.ENTRANCE = None if look["entrance"] == "none" else look["entrance"]
+        frames = FX.SPINNERS.get(look["spinner"], (None, K.SPIN))[1]
+        loading = TOOLS[self.tool][2]
+
+        h, w = h - 1, w - 1                      # leave room for a drop shadow
+        P.box(y, x, h, w, self.C["primary"])
+        desc = dict(self.opts)[opt]
+        self.put(y, x + 2, f" {CAT[self.cat][1]}: {opt} ", self.C["primary"] | curses.A_BOLD)
+        self.put(y + h - 1, x + 2, K.fit(f" {desc} ", w - 4), self.C["variant"])
+
+        # banner: entrance replays on a loop while browsing entrances, otherwise on r / tool change
+        bt = now - self.bstart
+        if cat == "reveal":
+            bt %= 2.6
+        by = y + max(2, (h - 18) // 2)            # centre the pretend screen in the pane
+        P.banner(by, x + max(2, (w - P.banner_w) // 2), bt if bt < 1.0 else None)
+
+        body = by + 4
+        sp = frames[int(now * 12) % len(frames)]
+        P._ox = x
+        if cat == "loader":
+            f = FX.LOADERS[opt][1]
+            if callable(f):
+                f(P, body + 1, w, now - self.lstart)
+            elif f is None:
+                P.center(body + 2, "this tool keeps its own loader animation", self.C["dim"], 0, w)
+            P.center(body + 5, f"{sp} {loading}", self.C["dim"], 0, w)
+        elif cat == "spinner":
+            P.center(body + 1, f"{sp}  {loading}", self.C["fg"] | curses.A_BOLD, 0, w)
+            P.center(body + 3, " ".join(frames), self.C["dim"], 0, w)
+            for i, (k, s) in enumerate([("primary", "working on it"), ("secondary", "almost done"),
+                                        ("tertiary", "one moment")]):
+                fsp = frames[int(now * 12 + i * 2) % len(frames)]
+                P.center(body + 5 + i, f"{fsp} {s}", self.C[k], 0, w)
+        else:
+            if cat == "entrance" and now - self.lstart > 2.4:
+                self.lstart = now
+            lw = min(w - 8, 54)
+            lx = (w - lw) // 2
+            rows = TOOLS[self.tool][3]
+            selected = int(now / 0.9) % len(rows) if cat == "select" else 1
+            for i, text in enumerate(rows):
+                e = P.entering(i, since=self.lstart) if cat == "entrance" else {"show": True}
+                if not e.get("show", True):
+                    continue
+                if e.get("chars") is not None:
+                    text = text[:e["chars"]]
+                a = self.C["fg"]
+                lvl = e.get("level")
+                if lvl in ("dim", "variant"):
+                    a = self.C[lvl]
+                elif lvl == "flash":
+                    a = self.C["fg"] | curses.A_REVERSE
+                P.row(body + i + e.get("dy", 0), lx + e.get("dx", 0), lw, text, a, i == selected)
+            P.center(body + len(rows) + 1, f"{sp} {loading}", self.C["dim"], 0, w)
+        P._ox = 0
+        ky = y + h - 3
+        if ky > body + 7:
+            self.put(ky - 1, x + 2, "╌" * (w - 4), self.C["dim"])
+            P.keys_line(ky, x + 2, SAMPLE_KEYS, x + w - 2)
+
+    # ── loop ─────────────────────────────────────────────────────────────
+    def help(self):
+        lines = [
+            "Browse looks in each drawer and pick the ones you like for each tool.",
+            "The preview on the right is a pretend version of the chosen tool",
+            "wearing everything you've picked for it so far, plus the look under",
+            "the cursor.",
+            "",
+            "←→  h l  tab       switch drawer (entrance, idle, font, ...)",
+            "↑↓  j k  pgup/dn   browse looks",
+            "[ ]  1-8           switch tool",
+            "space / ⏎          pick this look for this tool (again = unpick)",
+            "a                  pick this look for every tool",
+            "x  /  X            unpick this drawer / all picks for this tool",
+            "s                  surprise me: random looks for this tool",
+            "r                  replay the entrance and the list arrival",
+            "e                  show what will be handed over",
+            "y                  copy that to the clipboard",
+            "q  esc             save and quit",
+            "",
+            "markers:  ● picked for this tool   ◆ picked for every tool   now = what it uses today",
+            "a pick for one tool beats a pick for every tool.",
+            "",
+            f"picks live in {PICKS_TXT}",
+            'then tell Claude "apply my stylebook picks".',
+        ]
+        self.pager("stylebook", lines)
+
+    def run(self):
+        self.intro(text="opening the drawers…", minimum=1.0)
+        while True:
+            self.draw()
+            ch = self.key()
+            if ch is None or ch == curses.KEY_RESIZE:
+                continue
+            n = len(self.opts)
+            if ch in ("q", "\x1b", "\x03"):
+                self.save()
+                return 0
+            elif ch in (curses.KEY_RIGHT, "l", "\t"):
+                self.cat = (self.cat + 1) % len(CAT); self.jump()
+            elif ch in (curses.KEY_LEFT, "h", curses.KEY_BTAB):
+                self.cat = (self.cat - 1) % len(CAT); self.jump()
+            elif ch in (curses.KEY_DOWN, "j"):
+                self.sel = (self.sel + 1) % n; self.on_move()
+            elif ch in (curses.KEY_UP, "k"):
+                self.sel = (self.sel - 1) % n; self.on_move()
+            elif ch == curses.KEY_NPAGE:
+                self.sel = min(n - 1, self.sel + 10); self.on_move()
+            elif ch == curses.KEY_PPAGE:
+                self.sel = max(0, self.sel - 10); self.on_move()
+            elif ch in (curses.KEY_HOME, "g"):
+                self.sel = 0; self.on_move()
+            elif ch in (curses.KEY_END, "G"):
+                self.sel = n - 1; self.on_move()
+            elif ch in ("]", "}"):
+                self.tool = (self.tool + 1) % len(TOOLS); self.jump(); self.lstart = time.time()
+            elif ch in ("[", "{"):
+                self.tool = (self.tool - 1) % len(TOOLS); self.jump(); self.lstart = time.time()
+            elif isinstance(ch, str) and ch in "12345678":
+                self.tool = int(ch) - 1; self.jump(); self.lstart = time.time()
+            elif ch in (" ", "\n", "\r", curses.KEY_ENTER):
+                self.pick(self.tkey)
+            elif ch == "a":
+                self.pick(ALL)
+            elif ch == "x":
+                if self.picks[self.tkey].pop(CATKEYS[self.cat], None):
+                    self.say(f"unpicked {CATKEYS[self.cat]}", "yellow"); self.save()
+            elif ch == "X":
+                if self.picks[self.tkey] and self.confirm(f"clear every pick for {TOOLS[self.tool][1] if self.tkey == ALL else self.tkey}?"):
+                    self.picks[self.tkey] = {}; self.save(); self.say("cleared", "yellow")
+            elif ch == "s":
+                for key, _, _, opts in CAT:
+                    choices = [o for o, _ in opts if o not in ("own",)]
+                    self.picks[self.tkey][key] = random.choice(choices)
+                self.save(); self.jump(); self.lstart = time.time()
+                self.say("surprise! x / X to undo", "green")
+            elif ch == "r":
+                self.bstart = self.lstart = time.time()
+            elif ch == "e":
+                self.pager("what Claude gets", export_text(self.picks).rstrip().split("\n"))
+            elif ch == "y":
+                self.save()
+                try:
+                    subprocess.run(["wl-copy"], input=export_text(self.picks).encode(), timeout=3, check=True)
+                    self.say("copied · paste it to Claude", "green")
+                except (OSError, subprocess.SubprocessError):
+                    self.say(f"no wl-copy · it's in {PICKS_TXT}", "yellow")
+            elif ch in ("?", curses.KEY_F1):
+                self.help()
+
+    def on_move(self):
+        cat = CATKEYS[self.cat]
+        if cat == "reveal":
+            self.bstart = time.time()
+        if cat in ("entrance", "loader"):
+            self.lstart = time.time()
+
+
+def list_fn(a):
+    for key, title, attr, opts in CAT:
+        print(f"{title} ({attr}):")
+        for n, d in opts:
+            print(f"  {n:<11} {d}")
+    print()
+    print(export_text(load_picks()), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(K.main(App, "browse TUI looks and pick them per tool", list_fn=list_fn))

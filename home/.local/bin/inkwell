@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""
+inkwell - a quiet, distraction-free writing app in the desktop theme.
+
+  inkwell                 new draft in ~/Documents/Writing (saved as you go)
+  inkwell notes.md        open / create a file
+  inkwell --plain         no animations
+
+A centred column, soft-wrapped, with light markdown colouring (# headings,
+**bold**, *italic*, `code`, > quotes, lists). Autosaves a moment after you stop
+typing. The status line hides while you write and comes back when you pause.
+
+  ^s save   ^q quit (saves)   ^z undo   ^y redo   ^o open a draft   ^n new draft
+  ^f focus mode (dims everything but the paragraph you're in)
+  ^t typewriter mode (keeps the line you're on in the middle)
+  ^g word goal   ^w column width   esc show/hide the status line   F1 keys
+"""
+import curses
+import datetime
+import os
+import re
+import sys
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K
+
+DIR = os.path.expanduser(os.environ.get("INKWELL_DIR", "~/Documents/Writing"))
+WIDTHS = [64, 76, 92]
+SAVE_AFTER = 1.5          # seconds of quiet before autosave
+HELP = [
+    "writing",
+    "  arrows · home/end · pgup/pgdn       move",
+    "  ctrl ←/→                            word left / right",
+    "  ctrl backspace                      delete word",
+    "",
+    "files",
+    "  ^s save   ^o open a draft   ^n new draft   ^q quit (saves)",
+    "",
+    "modes",
+    "  ^f focus: dim all but this paragraph",
+    "  ^t typewriter: keep this line in the middle",
+    "  ^w column width   ^g word goal   esc status line",
+    "",
+    "  ^z undo   ^y redo",
+]
+
+INLINE = [
+    (re.compile(r"\*\*[^*]+\*\*|__[^_]+__"), "bold"),
+    (re.compile(r"(?<![*\w])\*[^*\s][^*]*\*(?!\*)|(?<![_\w])_[^_\s][^_]*_(?!\w)"), "italic"),
+    (re.compile(r"`[^`]+`"), "code"),
+    (re.compile(r"\[[^\]]+\]\([^)]+\)|https?://\S+"), "link"),
+]
+
+
+def words_in(lines):
+    return sum(len(l.split()) for l in lines)
+
+
+def wrap(line, width):
+    """Soft-wrap one logical line into [(start, end)] segments (break after spaces)."""
+    if len(line) <= width:
+        return [(0, len(line))]
+    segs, s = [], 0
+    while len(line) - s > width:
+        cut = line.rfind(" ", s, s + width + 1)
+        if cut <= s:
+            cut = s + width            # one long word: hard break
+        else:
+            cut += 1                   # keep the space on this row
+        segs.append((s, cut))
+        s = cut
+    segs.append((s, len(line)))
+    return segs
+
+
+class App(K.Base):
+    NAME = "inkwell"
+    REVEAL = "glitch"          # stylebook picks (2026-11-29)
+    IDLE = "glitch"
+    FONT_STYLE = "round"
+    BANNER_COLOR = "mono"
+    SPINNER = "|/-\\"
+    LOADER = "blocks"
+    SELECT = "arrow"
+    CHIPS = "trailing"
+    ENTRANCE = "flash"
+    MIN = (40, 10)
+    TICK = 200
+
+    def __init__(self, scr, plain, args):
+        super().__init__(scr, plain)
+        self.path = None
+        self.lines = [""]
+        self.cy = self.cx = 0
+        self.goal_x = None
+        self.scroll = 0.0
+        self.scroll_target = 0
+        self.dirty = False
+        self.saved_at = 0.0
+        self.last_key = 0.0
+        self.last_type = 0.0
+        self.undo, self.redo = [], []
+        self.last_kind, self.last_edit = None, 0.0
+        self.fresh = []                       # (time, line, col) of just-typed characters
+        self.focus = False
+        self.typewriter = False
+        self.chrome = True
+        self.width_i = 1
+        self.goal = 0
+        self.goal_hit = 0.0
+        self.msg = None
+        self._md = {}
+        if args.file:
+            self.open(os.path.abspath(os.path.expanduser(args.file)))
+
+    # ── files ────────────────────────────────────────────────────────────
+    def open(self, path):
+        self.path = path
+        try:
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.lines = text.split("\n")
+            if len(self.lines) > 1 and self.lines[-1] == "":
+                self.lines.pop()
+        except FileNotFoundError:
+            self.lines = [""]
+        except OSError as ex:
+            self.lines = [""]
+            self.say(f"couldn't open: {ex.strerror}", "red")
+        self.cy, self.cx = len(self.lines) - 1, len(self.lines[-1])
+        self.dirty = False
+        self.undo, self.redo = [], []
+        self.scroll = self.scroll_target = 0
+        self.goal_hit = 0.0
+
+    def new_name(self):
+        first = next((l for l in self.lines if l.strip()), "")
+        slug = re.sub(r"[^a-z0-9]+", "-", first.lower().lstrip("# ")).strip("-")
+        slug = "-".join(slug.split("-")[:6])
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d")
+        base = f"{stamp} {slug}" if len(slug) >= 3 else datetime.datetime.now().strftime("%Y-%m-%d %H%M")
+        path = os.path.join(DIR, base + ".md")
+        n = 2
+        while os.path.exists(path):
+            path = os.path.join(DIR, f"{base} {n}.md")
+            n += 1
+        return path
+
+    def save(self, quiet=False):
+        if not self.dirty and self.path:
+            if not quiet:
+                self.saved_at = time.time()
+            return True
+        if not self.path:
+            if not any(l.strip() for l in self.lines):
+                return True                    # nothing written: no empty drafts
+            os.makedirs(DIR, exist_ok=True)
+            self.path = self.new_name()
+        tmp = self.path + ".inkwell-tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write("\n".join(self.lines) + "\n")
+            os.replace(tmp, self.path)
+        except OSError as ex:
+            self.say(f"save failed: {ex.strerror}", "red")
+            return False
+        self.dirty = False
+        self.saved_at = time.time()
+        return True
+
+    # ── editing ──────────────────────────────────────────────────────────
+    def snap(self, kind):
+        now = time.time()
+        if kind != self.last_kind or now - self.last_edit > 1.0:
+            self.undo.append((list(self.lines), self.cy, self.cx))
+            if len(self.undo) > 400:
+                self.undo.pop(0)
+            self.redo.clear()
+        self.last_kind, self.last_edit = kind, now
+        self.dirty = True
+
+    def restore(self, src, dst):
+        if not src:
+            self.say("nothing to " + ("undo" if src is self.undo else "redo"), "dim")
+            return
+        dst.append((list(self.lines), self.cy, self.cx))
+        self.lines, self.cy, self.cx = src.pop()
+        self.dirty = True
+        self.last_kind = None
+        self.fresh.clear()
+
+    def insert(self, text):
+        self.snap("type")
+        ln = self.lines[self.cy]
+        self.lines[self.cy] = ln[:self.cx] + text + ln[self.cx:]
+        now = time.time()
+        for i in range(len(text)):
+            self.fresh.append((now, self.cy, self.cx + i))
+        self.cx += len(text)
+        self.goal_x = None
+        self.last_type = now
+
+    def newline(self):
+        self.snap("newline")
+        ln = self.lines[self.cy]
+        # keep list / quote markers going on the next line
+        m = re.match(r"^(\s*(?:[-*+] |\d+[.)] |> ))", ln)
+        carry = ""
+        if m and self.cx >= len(m.group(1)):
+            if ln.strip() == m.group(1).strip():          # empty item: end the list
+                self.lines[self.cy] = ""
+                self.cx = 0
+                return
+            carry = m.group(1)
+            nm = re.match(r"^(\s*)(\d+)([.)] )", carry)
+            if nm:
+                carry = f"{nm.group(1)}{int(nm.group(2)) + 1}{nm.group(3)}"
+        self.lines[self.cy] = ln[:self.cx]
+        self.lines.insert(self.cy + 1, carry + ln[self.cx:])
+        self.cy += 1
+        self.cx = len(carry)
+        self.goal_x = None
+        self.fresh.clear()
+        self.last_type = time.time()
+
+    def backspace(self):
+        if self.cx > 0:
+            self.snap("delete")
+            ln = self.lines[self.cy]
+            self.lines[self.cy] = ln[:self.cx - 1] + ln[self.cx:]
+            self.cx -= 1
+        elif self.cy > 0:
+            self.snap("delete")
+            prev = self.lines[self.cy - 1]
+            self.lines[self.cy - 1] = prev + self.lines.pop(self.cy)
+            self.cy -= 1
+            self.cx = len(prev)
+        self.goal_x = None
+        self.fresh = [f for f in self.fresh if f[1] != self.cy or f[2] < self.cx]
+        self.last_type = time.time()
+
+    def delete(self):
+        ln = self.lines[self.cy]
+        if self.cx < len(ln):
+            self.snap("delete")
+            self.lines[self.cy] = ln[:self.cx] + ln[self.cx + 1:]
+        elif self.cy < len(self.lines) - 1:
+            self.snap("delete")
+            self.lines[self.cy] = ln + self.lines.pop(self.cy + 1)
+        self.fresh.clear()
+
+    def word_left(self):
+        if self.cx == 0:
+            if self.cy > 0:
+                self.cy -= 1
+                self.cx = len(self.lines[self.cy])
+            return
+        ln = self.lines[self.cy]
+        i = self.cx
+        while i > 0 and not ln[i - 1].isalnum():
+            i -= 1
+        while i > 0 and ln[i - 1].isalnum():
+            i -= 1
+        self.cx = i
+
+    def word_right(self):
+        ln = self.lines[self.cy]
+        if self.cx >= len(ln):
+            if self.cy < len(self.lines) - 1:
+                self.cy += 1
+                self.cx = 0
+            return
+        i = self.cx
+        while i < len(ln) and not ln[i].isalnum():
+            i += 1
+        while i < len(ln) and ln[i].isalnum():
+            i += 1
+        self.cx = i
+
+    def delete_word(self):
+        start, line = self.cx, self.cy
+        if start == 0:
+            self.backspace()
+            return
+        self.word_left()
+        if self.cy == line and self.cx < start:
+            self.snap("delete")
+            ln = self.lines[self.cy]
+            self.lines[self.cy] = ln[:self.cx] + ln[start:]
+        elif start == 0:
+            self.backspace()
+        self.fresh.clear()
+
+    # ── layout ───────────────────────────────────────────────────────────
+    @property
+    def width(self):
+        W = self.scr.getmaxyx()[1]
+        return max(20, min(WIDTHS[self.width_i], W - 6))
+
+    def layout(self):
+        """Visual rows [(line, start, end)] and the cursor's (row, x)."""
+        w = self.width
+        rows, cur = [], (0, 0)
+        for li, ln in enumerate(self.lines):
+            segs = wrap(ln, w)
+            for si, (s, e) in enumerate(segs):
+                if li == self.cy and (s <= self.cx < e or (si == len(segs) - 1 and self.cx >= s)):
+                    cur = (len(rows), self.cx - s)
+                rows.append((li, s, e))
+        return rows, cur
+
+    def vmove(self, d, rows, cur):
+        vr = max(0, min(len(rows) - 1, cur[0] + d))
+        if self.goal_x is None:
+            self.goal_x = cur[1]
+        li, s, e = rows[vr]
+        last = vr + 1 >= len(rows) or rows[vr + 1][0] != li
+        end = e if last else max(s, e - 1)
+        self.cy, self.cx = li, min(s + self.goal_x, end)
+
+    def paragraph(self):
+        a = b = self.cy
+        while a > 0 and self.lines[a - 1].strip():
+            a -= 1
+        while b < len(self.lines) - 1 and self.lines[b + 1].strip():
+            b += 1
+        return a, b
+
+    # ── markdown colouring ───────────────────────────────────────────────
+    def md(self, ln):
+        hit = self._md.get(ln)
+        if hit is not None:
+            return hit
+        base = self.C["fg"]
+        attrs = [base] * len(ln)
+        m = re.match(r"^(#{1,6}) ", ln)
+        if m:
+            role = ["primary", "secondary", "tertiary"][min(2, len(m.group(1)) - 1)]
+            attrs = [self.C[role] | curses.A_BOLD] * len(ln)
+            for i in range(len(m.group(1)) + 1):
+                attrs[i] = self.C["dim"]
+        elif ln.startswith(">"):
+            attrs = [self.C["variant"] | curses.A_ITALIC] * len(ln)
+            attrs[0] = self.C["tertiary"] | curses.A_BOLD
+        else:
+            lm = re.match(r"^(\s*)([-*+]|\d+[.)])( )", ln)
+            if lm:
+                for i in range(lm.start(2), lm.end(2)):
+                    attrs[i] = self.C["primary"] | curses.A_BOLD
+            for rx, kind in INLINE:
+                for mm in rx.finditer(ln):
+                    for i in range(mm.start(), mm.end()):
+                        if kind == "bold":
+                            attrs[i] = attrs[i] | curses.A_BOLD
+                        elif kind == "italic":
+                            attrs[i] = attrs[i] | curses.A_ITALIC
+                        elif kind == "code":
+                            attrs[i] = self.C["green"]
+                        else:
+                            attrs[i] = self.C["secondary"] | curses.A_UNDERLINE
+                    if kind in ("bold", "italic", "code"):   # markers fade back
+                        mk = 2 if kind == "bold" else 1
+                        for i in list(range(mm.start(), mm.start() + mk)) + list(range(mm.end() - mk, mm.end())):
+                            attrs[i] = self.C["dim"]
+        if len(self._md) > 4000:
+            self._md.clear()
+        self._md[ln] = attrs
+        return attrs
+
+    def on_retheme(self):
+        self._md.clear()
+
+    # ── drawing ──────────────────────────────────────────────────────────
+    def draw(self):
+        fr = self.frame()
+        if not fr:
+            return
+        H, W = fr
+        now = time.time()
+        rows, cur = self.layout()
+        top, bottom = 2, H - 3
+        view = bottom - top
+        w = self.width
+        x0 = (W - w) // 2
+        # where the view wants to be
+        if self.typewriter:
+            self.scroll_target = max(0, cur[0] - view // 2)
+        else:
+            margin = min(4, view // 4)
+            if cur[0] < self.scroll_target + margin:
+                self.scroll_target = max(0, cur[0] - margin)
+            elif cur[0] >= self.scroll_target + view - margin:
+                self.scroll_target = cur[0] - view + margin + 1
+            self.scroll_target = max(0, min(self.scroll_target, max(0, len(rows) - view + margin)))
+        # glide towards it
+        if self.plain or abs(self.scroll_target - self.scroll) < 0.5:
+            self.scroll = float(self.scroll_target)
+        else:
+            self.scroll += (self.scroll_target - self.scroll) * 0.35
+        first = int(round(self.scroll))
+        para = self.paragraph() if self.focus else None
+        fresh = {(li, c): t for t, li, c in self.fresh}
+        for r in range(view):
+            vr = first + r
+            if vr >= len(rows):
+                break
+            li, s, e = rows[vr]
+            ln = self.lines[li]
+            attrs = self.md(ln)
+            dim_line = para and not (para[0] <= li <= para[1])
+            x = x0
+            for c in range(s, e):
+                a = self.C["dim"] if dim_line else attrs[c]
+                t = fresh.get((li, c))
+                if t is not None and not self.plain:
+                    age = now - t
+                    if age < 0.07:
+                        a = self.C["dim"]                 # wet ink…
+                    elif age < 0.16:
+                        a = self.C["variant"]             # …drying
+                self.put(top + r, x, ln[c], a)
+                x += 1
+        if len(self.lines) == 1 and not self.lines[0]:
+            self.put(top, x0, "start writing…", self.C["dim"] | curses.A_ITALIC)
+            self.put(top + 2, x0, "F1 shows the keys", self.C["dim"])
+        # scroll position hint on the right edge
+        if len(rows) > view:
+            pos = int(first / max(1, len(rows) - view) * (view - 1))
+            self.put(top + pos, min(W - 2, x0 + w + 3), "┃", self.C["dim"])
+        self.fresh = [f for f in self.fresh if now - f[0] < 0.2]
+        self.status(H, W, x0, w, now)
+        self.show()
+        # the real terminal cursor marks where you type
+        cy = top + cur[0] - first
+        if top <= cy < bottom and not self._modal:
+            curses.curs_set(1)
+            try:
+                self.scr.move(cy, x0 + cur[1])
+            except curses.error:
+                pass
+            self.scr.refresh()
+
+    def status(self, H, W, x0, w, now):
+        typing = now - self.last_type < 1.4
+        if not self.chrome or typing:
+            return
+        since = now - max(self.last_type, 0)
+        fade = self.C["dim"] if since < 1.8 else None        # comes back softly
+        y = H - 2
+        n = words_in(self.lines)
+        mins = max(1, round(n / 230)) if n else 0
+        right = f"{n:,} word{'s' if n != 1 else ''}" + (f" · {mins} min" if n else "")
+        if self.goal:
+            pct = min(100, n * 100 // self.goal)
+            lit = pct // 10
+            if now - self.goal_hit < 2.5 and not self.plain:
+                spark = "✦✧⋆✧"[int(now * 8) % 4]
+                right = f"{spark} goal reached {spark}  " + right
+            else:
+                right = "▰" * lit + "▱" * (10 - lit) + f" {pct}%  " + right
+        self.put(y, x0 + w - K.swidth(right), right, fade or self.C["dim"])
+        # left side gets whatever room is left: name first, then the save state
+        age = now - self.saved_at
+        state, scol = "", None
+        if self.dirty:
+            state, scol = "● unsaved", (fade or self.C["yellow"])
+        elif self.saved_at and age < 3:
+            state = "✓ saved"
+            scol = self.C["green"] | curses.A_BOLD if age < 0.6 else self.C["green"] if age < 1.8 else self.C["dim"]
+        room = w - K.swidth(right) - 3 - (len(state) + 2 if state else 0)
+        name = os.path.basename(self.path) if self.path else "untitled draft"
+        name = K.fit(name.removesuffix(".md"), max(4, room))
+        self.put(y, x0, name, fade or self.C["variant"])
+        if state:
+            self.put(y, x0 + K.swidth(name) + 2, state, scol)
+        modes = " ".join(m for m, on in (("focus", self.focus), ("typewriter", self.typewriter)) if on)
+        if modes:
+            self.center(1, modes, self.C["dim"])
+        if self.msg and now - self.msg[2] < 3:
+            self.center(H - 1, self.msg[0], self.C.get(self.msg[1], self.C["fg"]))
+
+    # ── modals ───────────────────────────────────────────────────────────
+    def picker(self):
+        os.makedirs(DIR, exist_ok=True)
+        files = []
+        for f in os.listdir(DIR):
+            if f.endswith((".md", ".txt")):
+                p = os.path.join(DIR, f)
+                try:
+                    with open(p, encoding="utf-8", errors="replace") as fh:
+                        txt = fh.read()
+                except OSError:
+                    continue
+                first = next((l.strip("# ").strip() for l in txt.splitlines() if l.strip()), "(empty)")
+                files.append((os.path.getmtime(p), p, first, len(txt.split())))
+        files.sort(reverse=True)
+        if not files:
+            self.say(f"no drafts yet in {DIR.replace(os.path.expanduser('~'), '~')}", "dim")
+            return None
+        sel, q = 0, ""
+        opened = time.time()
+        self._modal += 1
+        curses.curs_set(0)
+        try:
+            while True:
+                self.draw()
+                H, W = self.scr.getmaxyx()
+                vis = [f for f in files if q.lower() in (os.path.basename(f[1]) + f[2]).lower()]
+                sel = max(0, min(sel, len(vis) - 1))
+                w = min(76, W - 4)
+                h = min(len(vis) + 5, H - 2, 18)
+                x, y = (W - w) // 2, (H - h) // 2
+                self.box(y, x, h, w, self.C["primary"], "drafts")
+                self.put(y + 1, x + 2, "/ " + (q or ""), self.C["fg"] | curses.A_BOLD)
+                top = max(0, sel - (h - 5) + 1)
+                for i, (mt, p, first, n) in enumerate(vis[top:top + h - 4]):
+                    if not self.rowin(i, since=opened):
+                        continue
+                    on = top + i == sel
+                    a = self.rowattr(self.C["fg"] | (curses.A_BOLD if on else 0), on)
+                    self.rowfill(y + 3 + i, x + 1, w - 2, on)
+                    self.rowmark(y + 3 + i, x + 2, on)
+                    self.put(y + 3 + i, x + 4, K.fit(first, w - 28), a)
+                    meta = f"{n:>5} words · {K.ago(mt)}"
+                    self.put(y + 3 + i, x + w - len(meta) - 2, meta, self.rowattr(self.C["dim"], on))
+                self.scr.refresh()
+                ch = self.key()
+                if ch is None:
+                    continue
+                if ch in ("\x1b", "\x03", "\x0f"):
+                    return None
+                if ch in ("\n", "\r", curses.KEY_ENTER):
+                    return vis[sel][1] if vis else None
+                if ch == curses.KEY_DOWN:
+                    sel += 1
+                elif ch == curses.KEY_UP:
+                    sel -= 1
+                elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                    q = q[:-1]
+                elif isinstance(ch, str) and ch.isprintable():
+                    q += ch
+                    sel = 0
+        finally:
+            self._modal -= 1
+
+    # ── loop ─────────────────────────────────────────────────────────────
+    def handle(self, ch):
+        rows, cur = None, None
+        if isinstance(ch, int) and ch in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
+            rows, cur = self.layout()
+        name = curses.keyname(ch).decode() if isinstance(ch, int) else ""
+        H = self.scr.getmaxyx()[0]
+        if ch == curses.KEY_UP:
+            self.vmove(-1, rows, cur)
+        elif ch == curses.KEY_DOWN:
+            self.vmove(1, rows, cur)
+        elif ch == curses.KEY_PPAGE:
+            self.vmove(-(H - 6), rows, cur)
+        elif ch == curses.KEY_NPAGE:
+            self.vmove(H - 6, rows, cur)
+        elif ch == curses.KEY_LEFT:
+            if self.cx > 0:
+                self.cx -= 1
+            elif self.cy > 0:
+                self.cy -= 1
+                self.cx = len(self.lines[self.cy])
+            self.goal_x = None
+        elif ch == curses.KEY_RIGHT:
+            if self.cx < len(self.lines[self.cy]):
+                self.cx += 1
+            elif self.cy < len(self.lines) - 1:
+                self.cy += 1
+                self.cx = 0
+            self.goal_x = None
+        elif name.startswith("kLFT"):
+            self.word_left()
+            self.goal_x = None
+        elif name.startswith("kRIT"):
+            self.word_right()
+            self.goal_x = None
+        elif ch in (curses.KEY_HOME, "\x01"):
+            self.cx = 0
+            self.goal_x = None
+        elif ch in (curses.KEY_END, "\x05"):
+            self.cx = len(self.lines[self.cy])
+            self.goal_x = None
+        elif ch in ("\n", "\r", curses.KEY_ENTER):
+            self.newline()
+        elif ch in ("\x7f", curses.KEY_BACKSPACE):
+            self.backspace()
+        elif ch == "\x08":                         # ctrl-backspace (kitty)
+            self.delete_word()
+        elif ch == curses.KEY_DC:
+            self.delete()
+        elif ch == "\t":
+            self.insert("    ")
+        elif ch == "\x1a":
+            self.restore(self.undo, self.redo)
+        elif ch == "\x19":
+            self.restore(self.redo, self.undo)
+        elif ch == "\x13":
+            if self.save():
+                self.saved_at = time.time()
+        elif ch == "\x06":
+            self.focus = not self.focus
+        elif ch == "\x14":
+            self.typewriter = not self.typewriter
+        elif ch == "\x17":                         # ^w: column width
+            self.width_i = (self.width_i + 1) % len(WIDTHS)
+            self.say(f"column {WIDTHS[self.width_i]} wide", "dim")
+        elif ch == "\x1b":
+            self.chrome = not self.chrome
+        elif ch == curses.KEY_F1:
+            curses.curs_set(0)
+            self.pager("keys", HELP)
+        elif ch == "\x07":
+            curses.curs_set(0)
+            g = self.ask("word goal", "how many words? (0 turns it off)", initial=str(self.goal or ""))
+            if g is not None and g.strip().isdigit():
+                self.goal = int(g)
+                self.goal_hit = 0.0
+        elif ch == "\x0f":
+            p = self.picker()
+            if p:
+                self.save(quiet=True)
+                self.open(p)
+                self.say(f"opened {os.path.basename(p)}", "dim")
+        elif ch == "\x0e":
+            self.save(quiet=True)
+            self.path = None
+            self.lines = [""]
+            self.cy = self.cx = 0
+            self.dirty = False
+            self.undo, self.redo = [], []
+            self.say("new draft", "dim")
+        elif isinstance(ch, str) and (ch.isprintable() or ch == " "):
+            self.insert(ch)
+        return True
+
+    def run(self):
+        try:
+            return self._run()
+        finally:
+            if os.environ.get("KITTY_WINDOW_ID"):
+                sys.stdout.write("\033]112\007")     # give the terminal its own cursor colour back
+                sys.stdout.flush()
+
+    def _run(self):
+        curses.curs_set(0)
+
+        def nib(y, W, t):            # a nib drawing a line of ink
+            n = 30
+            pos = min(n, int(t / 0.65 * n))
+            x0 = (W - n) // 2
+            self.put(y + 1, x0, "─" * pos, self.C["primary"])
+            if pos < n:
+                self.put(y + 1, x0 + pos, "✒", self.C["fg"] | curses.A_BOLD)
+        what = os.path.basename(self.path) if self.path else "a fresh page"
+        self.intro(extra=nib, text=f"opening {what}…", minimum=0.75)
+        self.wipe()
+        if os.environ.get("KITTY_WINDOW_ID"):
+            sys.stdout.write("\033]12;" + (self.T.vals.get("primary", "") if self.T else "") + "\007")
+            sys.stdout.flush()
+        while True:
+            self.draw()
+            animating = (self.fresh or abs(self.scroll_target - self.scroll) >= 0.5
+                         or time.time() - self.saved_at < 3 or time.time() - self.goal_hit < 2.5
+                         or time.time() - self.last_type < 2)
+            self.scr.timeout(30 if animating and not self.plain else self.TICK)
+            ch = self.key()
+            if ch is None:
+                if self.dirty and time.time() - self.last_edit > SAVE_AFTER:
+                    self.save(quiet=True)
+                continue
+            if ch == curses.KEY_RESIZE:
+                self.wipe()
+                continue
+            if ch in ("\x11", "\x03"):            # ^q / ^c: save and leave
+                self.save(quiet=True)
+                return None
+            before = words_in(self.lines) if self.goal else 0
+            self.handle(ch)
+            # drain anything else already typed (fast typing / paste) before redrawing
+            self.scr.timeout(0)
+            while True:
+                nxt = self.key()
+                if nxt is None:
+                    break
+                if nxt in ("\x11", "\x03"):
+                    self.save(quiet=True)
+                    return None
+                self.handle(nxt)
+            if self.goal and before < self.goal <= words_in(self.lines):
+                self.goal_hit = time.time()
+
+
+def extra_args(ap):
+    ap.add_argument("file", nargs="?", help="file to open or create (default: a new draft)")
+
+
+if __name__ == "__main__":
+    sys.exit(K.main(App, "Distraction-free writing in the desktop theme.", extra_args=extra_args))

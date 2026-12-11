@@ -1,0 +1,295 @@
+#!/usr/bin/env python3
+"""
+palette - theme picker (SUPER+SHIFT+T), front end for ~/.local/bin/theme.
+
+  palette            the picker (tui-float palette opens it floating)
+  palette --plain    no animations
+  palette --list     print the presets and exit
+
+Every preset with its colour strip; the right pane shows the preview card
+(wallpaper + mini terminal, inside kitty) and the full palette. ⏎ applies the
+theme and keeps the picker open, so you can flick through them; the picker
+recolours itself along with the desktop. b cycles the preset's wallpapers,
+the last entry goes back to wallpaper-generated colours (matugen).
+"""
+import curses
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K
+
+HOME = os.path.expanduser("~")
+PRESET_DIR = os.path.join(HOME, ".local/share/theme-presets")
+PREVIEWS = os.path.join(HOME, ".cache/theme-previews")
+MODE_FILE = os.path.join(HOME, ".config/theme/mode")
+THEME = os.path.join(HOME, ".local/bin/theme")
+STRIP = ["background", "lighter_background", "foreground", "accent", "secondary", "tertiary",
+         "red", "yellow", "green", "cyan", "blue", "magenta"]
+SLOT0 = 130          # palette slots/pairs we own (theme_tui uses 100-129)
+WALL = "wallpaper"
+
+
+def preset_order():
+    order = []
+    try:
+        src = open(THEME).read()
+        m = re.search(r"PRESETS=\(([^)]*)\)", src)
+        if m:
+            order = m.group(1).split()
+    except OSError:
+        pass
+    have = sorted(d for d in os.listdir(PRESET_DIR) if os.path.isfile(os.path.join(PRESET_DIR, d, "colors.toml")))
+    return [p for p in order if p in have] + [p for p in have if p not in order]
+
+
+class Preset:
+    def __init__(self, name):
+        self.name = name
+        self.colors, self.desc, self.mode = {}, "", "dark"
+        self.walls = []
+        if name == WALL:
+            self.desc = "colours generated from your own wallpaper (matugen)"
+            self.mode = "auto"
+            return
+        path = os.path.join(PRESET_DIR, name, "colors.toml")
+        txt = open(path).read()
+        self.colors = dict(re.findall(r'^(\w+)\s*=\s*"(#[0-9A-Fa-f]{6})"', txt, re.M))
+        m = re.search(r'^mode\s*=\s*"(\w+)"', txt, re.M)
+        if m:
+            self.mode = m.group(1)
+        comments = [l[1:].strip() for l in txt.splitlines() if l.startswith("#")]
+        if comments:
+            text = " ".join(comments)
+            text = text.split("--", 1)[1].strip() if "--" in text else text
+            self.desc = re.split(r"(?<=[.;])\s+(?=[A-Z])", text)[0]
+        if not self.desc:
+            self.desc = f"Omarchy's {name.replace('-', ' ')} palette"
+        bg = os.path.join(PRESET_DIR, name, "backgrounds")
+        if os.path.isdir(bg):
+            self.walls = sorted(os.path.join(bg, f) for f in os.listdir(bg))
+
+    @property
+    def title(self):
+        return "wallpaper (matugen)" if self.name == WALL else self.name.replace("-", " ")
+
+    def card(self):
+        p = os.path.join(PREVIEWS, ("_wallpaper" if self.name == WALL else self.name) + ".png")
+        if os.path.exists(p):
+            return p
+        return self.walls[0] if self.walls else None
+
+    def named_strip(self):
+        """[(short label, hex)] for the colours this preset defines."""
+        c = self.colors
+        short = {"background": "bg", "lighter_background": "pnl", "foreground": "fg", "accent": "acc",
+                 "secondary": "2nd", "tertiary": "3rd", "red": "red", "yellow": "yel", "green": "grn",
+                 "cyan": "cyn", "blue": "blu", "magenta": "mag"}
+        return [(short[k], c[k]) for k in STRIP if c.get(k)]
+
+    def strip(self):
+        return [h for _, h in self.named_strip()]
+
+
+def current():
+    try:
+        return open(MODE_FILE).read().strip()
+    except OSError:
+        return WALL
+
+
+class App(K.Base):
+    NAME = "palette"
+    REVEAL = "glitch"          # stylebook picks (2026-11-29)
+    IDLE = "glitch"
+    FONT_STYLE = "round"
+    BANNER_COLOR = "mono"
+    SPINNER = "|/-\\"
+    LOADER = "blocks"
+    SELECT = "arrow"
+    CHIPS = "trailing"
+    ENTRANCE = "flash"
+    MIN = (80, 20)
+
+    def __init__(self, scr, plain):
+        super().__init__(scr, plain)
+        self.presets = [Preset(n) for n in preset_order()] + [Preset(WALL)]
+        self.cur = current()
+        names = [p.name for p in self.presets]
+        self.sel = names.index(self.cur) if self.cur in names else len(names) - 1
+        self.top = 0
+        self.busy = None
+        self.pairs = {}
+        self.slot = SLOT0
+        self.swatch_ok = curses.can_change_color() and curses.COLORS >= 256
+
+    # ── colour swatches ──────────────────────────────────────────────────
+    def sw(self, hexv):
+        """A pair that paints `hexv` as background (cached per colour)."""
+        if not self.swatch_ok:
+            return curses.A_REVERSE
+        if hexv in self.pairs:
+            return self.pairs[hexv]
+        if self.slot >= min(curses.COLORS, 256) or self.slot >= curses.COLOR_PAIRS:
+            return curses.A_REVERSE
+        r, g, b = (int(hexv[i:i + 2], 16) for i in (1, 3, 5))
+        try:
+            curses.init_color(self.slot, r * 1000 // 255, g * 1000 // 255, b * 1000 // 255)
+            curses.init_pair(self.slot, self.slot, self.slot)
+        except curses.error:
+            self.swatch_ok = False
+            return curses.A_REVERSE
+        self.pairs[hexv] = curses.color_pair(self.slot)
+        self.slot += 1
+        return self.pairs[hexv]
+
+    # ── drawing ──────────────────────────────────────────────────────────
+    def draw(self):
+        fr = self.frame()
+        if not fr:
+            return
+        H, W = fr
+        self.banner(0, 2)
+        bx = self.banner_w + 5
+        if self.busy:
+            text, t0, cols = self.busy
+            n = 18
+            done = int((time.time() - t0) * 14) % (n + 1)
+            for i in range(n):
+                a = self.sw(cols[i % len(cols)]) if i < done and cols else self.C["dim"]
+                self.put(0, bx + i, " " if i < done and cols else "░", a)
+            self.put(0, bx + n + 2, text, self.C["fg"] | curses.A_BOLD)
+        else:
+            now = next((p for p in self.presets if p.name == self.cur), None)
+            self.put(0, bx, "now", self.C["dim"])
+            self.put(0, bx + 4, now.title if now else self.cur, self.C["primary"] | curses.A_BOLD)
+        self.put(1, bx, f"{len(self.presets) - 1} presets + wallpaper mode", self.C["dim"])
+        self.put(3, 0, "─" * W, self.C["dim"])
+
+        lw = 36
+        rows = H - 6
+        self.sel, self.top = self.clamp(self.sel, self.top, len(self.presets), rows)
+        for i, p in enumerate(self.presets[self.top:self.top + rows]):
+            if not self.rowin(i):
+                continue
+            y = 4 + i
+            on = self.top + i == self.sel
+            self.rowfill(y, 1, lw - 1, on)
+            self.rowmark(y, 1, on)
+            mark = "●" if p.name == self.cur else " "
+            self.put(y, 3, mark, self.rowattr(self.C["green"], on))
+            self.put(y, 5, K.fit(p.title, 20), self.rowattr(self.C["fg"] | (curses.A_BOLD if on else 0), on))
+            strip = p.strip()[:8]
+            for j, c in enumerate(strip):
+                self.put(y, 26 + j, " ", self.sw(c))
+        for y in range(4, H - 2):
+            self.put(y, lw + 1, "│", self.C["dim"])
+        self.detail(self.presets[self.sel], lw + 3, 4, W - lw - 5, H - 7)
+        self.footer([("⏎", "apply"), ("↑↓", "browse"), ("b", "next wallpaper"), ("q", "quit")], H, W)
+        self.show()
+
+    def detail(self, p, x, y, w, h):
+        self.put(y, x, p.title, self.C["primary"] | curses.A_BOLD)
+        tag = {"light": "light theme", "dark": "dark theme"}.get(p.mode, "follows the wallpaper")
+        self.put(y, x + K.swidth(p.title) + 2, f"· {tag}", self.C["dim"])
+        lines = K.wrap(p.desc, w)[:2]
+        for i, ln in enumerate(lines):
+            self.put(y + 1 + i, x, ln, self.C["variant"])
+        img_y = y + 4
+        img_h = max(4, min(h - 9, round(w * 349 / 560 * 0.48)))
+        if self.img.enabled:
+            if not self._modal and self.img.show(p.card(), x, img_y, w, img_h):
+                self.scr.redrawwin()
+        else:
+            self.put(img_y, x, "(open in kitty to see the preview card)", self.C["dim"])
+            img_h = 1
+        sy = img_y + img_h + 1
+        strip = p.named_strip()
+        if strip:
+            cw = max(2, min(5, w // len(strip)))
+            for j, (label, c) in enumerate(strip):
+                self.put(sy, x + j * cw, " " * cw, self.sw(c))
+                self.put(sy + 1, x + j * cw, " " * cw, self.sw(c))
+                if cw >= 4:
+                    self.put(sy + 2, x + j * cw, label, self.C["dim"])
+        if p.walls:
+            self.put(sy + 4, x, f"{len(p.walls)} wallpaper{'s' if len(p.walls) != 1 else ''}", self.C["dim"])
+
+    # ── actions ──────────────────────────────────────────────────────────
+    def apply(self, p):
+        if self.busy:
+            return
+        args = [THEME, "auto"] if p.name == WALL else [THEME, p.name]
+
+        def go():
+            try:
+                r = subprocess.run(args, capture_output=True, text=True, timeout=60)
+                ok = r.returncode == 0
+                err = (r.stderr or r.stdout).strip().splitlines()
+            except (OSError, subprocess.SubprocessError) as ex:
+                ok, err = False, [str(ex)]
+            self.busy = None
+            self.cur = current()
+            self.say(f"{p.title} applied" if ok else (err[-1] if err else "theme failed"),
+                     "green" if ok else "red")
+        self.busy = (f"painting {p.title}…", time.time(), p.strip() or [])
+        threading.Thread(target=go, daemon=True).start()
+
+    def next_wall(self):
+        if self.cur == WALL:
+            self.say("wallpaper mode has no preset wallpapers", "yellow")
+            return
+        r = subprocess.run([THEME, "bg"], capture_output=True, text=True)
+        self.say("next wallpaper" if r.returncode == 0 else (r.stderr.strip() or "no other wallpaper"),
+                 "green" if r.returncode == 0 else "yellow")
+
+    def on_retheme(self):
+        self.pairs.clear()       # theme reload re-inits colours; swatches redo themselves
+        self.slot = SLOT0
+
+    def run(self):
+        def drip(y, W, t):
+            cols = [c for p in self.presets for c in p.strip()[3:4]]
+            n = min(len(cols), int(t * 30))
+            x0 = (W - len(cols) * 2) // 2
+            for i in range(n):
+                self.put(y, x0 + i * 2, "  ", self.sw(cols[i]))
+        self.intro(extra=drip, text="mixing paint…", minimum=0.7)
+        while True:
+            self.draw()
+            ch = self.key()
+            if ch is None:
+                continue
+            if ch == curses.KEY_RESIZE:
+                self.wipe()
+            elif ch in ("\x1b", "q", "\x03"):
+                self.img.clear()
+                return None
+            elif ch in (curses.KEY_DOWN, "j", "\x0e", "\t"):
+                self.sel = (self.sel + 1) % len(self.presets)
+            elif ch in (curses.KEY_UP, "k", "\x10", curses.KEY_BTAB):
+                self.sel = (self.sel - 1) % len(self.presets)
+            elif ch in (curses.KEY_HOME, "g"):
+                self.sel = 0
+            elif ch in (curses.KEY_END, "G"):
+                self.sel = len(self.presets) - 1
+            elif ch in ("\n", "\r", curses.KEY_ENTER, " "):
+                self.apply(self.presets[self.sel])
+            elif ch == "b":
+                self.next_wall()
+
+
+def list_mode(_a):
+    cur = current()
+    for n in preset_order() + [WALL]:
+        p = Preset(n)
+        print(f"{'*' if n == cur else ' '} {p.title:<20} {p.desc[:80]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(K.main(App, "Theme picker for ~/.local/bin/theme.", list_fn=list_mode))

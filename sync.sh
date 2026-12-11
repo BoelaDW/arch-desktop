@@ -34,13 +34,18 @@ FILES=(
     .config/mpd/mpd.conf
     .config/rmpc
     .config/systemd/user/freecad-update.service .config/systemd/user/freecad-update.timer
-    .local/lib/python/theme_tui.py
+    .local/lib/python/theme_tui.py .local/lib/python/tui_kit.py
+    .local/lib/python/tui_fx.py .local/lib/python/tui_grad.py
+    .local/share/ly-theme/starfield.py .local/share/ly-theme/starfield.dur
 )
 SCRIPTS=(
     apply-theme.sh bt-menu.sh claude-usage.sh clip-menu crackhead-mode.sh freecad-update
     keybinds-menu.sh liftoff liftoff-launch notes power-menu screensaver-launch screensaver-run
     screenshot-region sweep theme theme-folder-icons toolbox toolbox-launch wallpaper-theme.sh
     waybar-sparkline.sh
+    airwave airwave-launch beltline bluewave firefox-theme glance hello inkwell inkwell-launch
+    jot keymap lightsout lock-starfield palette pasteboard press skywatch stylebook stylelab
+    tui-float
 )
 SKIP=(.config/theme/own-wallpaper)                      # points at a personal photo
 OMARCHY=(catppuccin everforest gruvbox kanagawa matte-black nord tokyo-night)

@@ -1,0 +1,114 @@
+"$schema" = 'https://starship.rs/config-schema.json'
+# Prompt layout. EDIT THIS FILE, not ~/.config/starship.toml: apply-theme.sh
+# builds that from this file plus a [palettes.system] made from colors.conf,
+# so the prompt follows the desktop theme (stylebook picks: one accent colour,
+# rounded caps, ❯ arrow).
+#
+#    󰣇 boela   …/Robot Design/Frog-Ish   main !2   took 3s ❯         14:02
+
+palette = 'system'
+add_newline = true
+
+format = """
+[](fg:primary)\
+$os\
+$username\
+[](fg:primary bg:surface)\
+$directory\
+[](fg:surface)\
+$git_branch\
+$git_status\
+$python\
+$nodejs\
+$rust\
+$golang\
+$c\
+$cmd_duration\
+$character"""
+
+right_format = "$jobs$time"
+
+[os]
+disabled = false
+style = "bg:primary fg:bg bold"
+format = "[$symbol]($style)"
+
+[os.symbols]
+Arch = "󰣇 "
+Linux = "󰌽 "
+
+[username]
+show_always = true
+style_user = "bg:primary fg:bg bold"
+style_root = "bg:error fg:bg bold"
+format = "[$user ]($style)"
+
+[directory]
+style = "bg:surface fg:fg"
+read_only_style = "bg:surface fg:error"
+read_only = " 󰌾"
+format = "[ $path]($style)[$read_only]($read_only_style)[ ]($style)"
+truncation_length = 3
+truncation_symbol = "…/"
+
+[directory.substitutions]
+"Documents" = "󰈙 "
+"Downloads" = " "
+"Music" = "󰝚 "
+"Pictures" = " "
+
+[git_branch]
+symbol = ""
+style = "fg:primary"
+format = " [$symbol $branch]($style)"
+
+[git_status]
+style = "fg:primary bold"
+format = "( [$all_status$ahead_behind]($style))"
+
+[python]
+symbol = ""
+style = "fg:dim"
+format = " [$symbol( $version)(\\($virtualenv\\))]($style)"
+
+[nodejs]
+symbol = ""
+style = "fg:dim"
+format = " [$symbol( $version)]($style)"
+
+[rust]
+symbol = ""
+style = "fg:dim"
+format = " [$symbol( $version)]($style)"
+
+[golang]
+symbol = ""
+style = "fg:dim"
+format = " [$symbol( $version)]($style)"
+
+[c]
+symbol = ""
+style = "fg:dim"
+format = " [$symbol( $version)]($style)"
+
+[cmd_duration]
+min_time = 2000
+style = "fg:dim"
+format = " [took $duration]($style)"
+show_notifications = true
+min_time_to_notify = 45000
+
+[character]
+success_symbol = " [❯](bold fg:primary)"
+error_symbol = " [❯](bold fg:error)"
+vimcmd_symbol = " [❮](bold fg:primary)"
+
+[jobs]
+style = "fg:secondary"
+format = "[$symbol$number]($style) "
+
+[time]
+disabled = false
+time_format = "%R"
+style = "fg:dim"
+format = "[$time]($style)"

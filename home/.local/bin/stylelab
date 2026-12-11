@@ -1,0 +1,501 @@
+#!/usr/bin/env python3
+"""stylelab - try gradients, accents, fonts, frames, rules, textures and status lines on a live mock tool, per theme.
+
+Companion to stylebook (which does motion: entrances, spinners, loaders).
+Everything is coloured from the theme, previewed on any preset without
+switching your desktop. Picks go to ~/.local/state/stylebook/lab.txt (+ .json);
+tell Claude "build my stylelab picks" and they get wired into every tool.
+"""
+import curses
+import json
+import os
+import random
+import sys
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K  # noqa: E402
+import tui_grad as G  # noqa: E402
+
+STATE = os.environ.get("STYLEBOOK_DIR") or os.path.expanduser("~/.local/state/stylebook")
+LAB_JSON = os.path.join(STATE, "lab.json")
+LAB_TXT = os.path.join(STATE, "lab.txt")
+ALL = "*"
+
+DRAWERS = [  # key, title, catalogue
+    ("accent", "accent", G.ACCENTS),
+    ("gradient", "gradient", G.GRADIENTS),
+    ("font", "font", G.FONTS),
+    ("frame", "frame", G.FRAMES),
+    ("rule", "rules", G.RULES),
+    ("select", "selection", G.SELECTS),
+    ("texture", "texture", G.TEXTURES),
+    ("status", "status", G.STATUSES),
+    ("cursor", "cursor", G.CURSORS),
+    ("spacing", "spacing", G.SPACINGS),
+]
+DKEYS = [d[0] for d in DRAWERS]
+TODAY = {"accent": "trio", "gradient": "across", "font": "round", "frame": "box", "rule": "thin",
+         "select": "arrow", "texture": "none", "status": "none", "cursor": "none", "spacing": "comfy"}
+
+MOCKS = [  # banner name, subtitle, panel title, rows, details
+    ("ROUTERPREP", "check g-code for the router", "jobs",
+     ["1 6mm single flute.gcode        ready", "2 4mm endmill.gcode             ready",
+      "lifter gear 1-1.nc              no feeds", "tower2 6mm.gcode                ready",
+      "mtg engraving.gcode             too deep", "drive plate.gcode               ready"],
+     [("X", "-2.0 → 109.0", "111 mm"), ("Y", "-2.0 → 156.0", "158 mm"), ("Z", "-8.00 → 5.00", "deepest 8.00")]),
+    ("AIRWAVE", "networks around you", "networks",
+     ["HomeNet-5G           ▂▄▆█  connected", "HomeNet               ▂▄▆_  wpa2",
+      "Cafe Guest            ▂▄__  open", "Spark-8F21             ▂___  wpa3",
+      "printer-direct        ▂▄▆_  wpa2", "Workshop              ▂▄__  wpa2"],
+     [("ip", "10.0.0.42", "dhcp"), ("rate", "866 Mb/s", "5 GHz"), ("signal", "-48 dBm", "great")]),
+    ("JOT", "notes, fast", "notes",
+     ["robot build log            812 words", "pitch draft                340 words",
+      "inbox                       95 words", "parts to order             61 words",
+      "ideas                     1.2k words", "untitled                     0 words"],
+     [("notes", "42", "in 6 folders"), ("today", "3 edited", "1.1k words"), ("sync", "local", "~/Documents/Notes")]),
+]
+
+
+def load_picks():
+    try:
+        with open(LAB_JSON) as f:
+            d = json.load(f)
+        return {k: dict(v) for k, v in d.items() if isinstance(v, dict)}
+    except (OSError, ValueError):
+        return {}
+
+
+def export_text(picks):
+    out = [f"stylelab picks · {time.strftime('%Y-%m-%d %H:%M')}",
+           'tell Claude: "build my stylelab picks" (unlisted = keep today\'s look)', ""]
+    if not any(picks.values()):
+        out.append("(nothing picked yet)")
+    for key in [ALL] + sorted(k for k in picks if k != ALL):
+        p = picks.get(key) or {}
+        if p:
+            label = "all themes" if key == ALL else key
+            out.append(f"{label:<14} " + "  ".join(f"{d}={p[d]}" for d in DKEYS if d in p))
+    return "\n".join(out) + "\n"
+
+
+class Lab:
+    """Drawing kit for the preview: a preset's palette + the look being tried."""
+
+    def __init__(self, app, pal, look, preset):
+        self.app, self.pal, self.look, self.preset = app, pal, look, preset
+        v = pal.vals
+        R = lambda n: G.role(v, n)
+        self.hx = {n: R(n) for n in ("bg", "surface", "fg", "variant", "dim", "muted", "primary", "bright")}
+        self.stops = G.accent_stops(look["accent"], v)
+        self.ramp_h = G.ramp(self.stops, 16)
+        self.ramp = [pal.attr(h, None, True) for h in self.ramp_h]
+        self.fade = pal.ramp_attrs([self.ramp_h[-1], R("bg")], 16)
+        self.acc = pal.attr(R("primary"), None, True)
+        self.fg = pal.attr(R("fg"))
+        self.variant = pal.attr(R("variant"))
+        self.dim = pal.attr(R("dim"))
+        self.muted = pal.attr(R("muted"))
+        self.faint = pal.attr(G.mix(R("dim"), R("bg"), 0.55))
+        self.bright = pal.attr(R("bright"), None, True)
+        self.sel = pal.attr(R("fg"), R("surface"))
+        self.surface = pal.attr(R("surface"), R("surface"))
+        self.surface_acc = pal.attr(R("primary"), R("surface"), True)
+        self.x0, self.x1 = 0, 10 ** 6
+
+    def put(self, y, x, s, a=0):
+        if x >= self.x1 or not s:
+            return
+        if x < self.x0:
+            s, x = s[self.x0 - x:], self.x0
+        room = self.x1 - x
+        if G.swidth(s) > room:
+            s = K.fit(s, room)
+        self.app.put(y, x, s, a)
+
+    def ramp_at(self, t):
+        return self.ramp[max(0, min(15, int(t * 15 + 0.5)))]
+
+    def ramp_list(self, n):
+        return [self.ramp_at(i / max(1, n - 1)) for i in range(n)]
+
+    def ramp_hex(self, n):
+        return [self.ramp_h[max(0, min(15, round(i / max(1, n - 1) * 15)))] for i in range(n)]
+
+    def seg(self, hexc):
+        return self.pal.attr(self.hx["bg"], hexc, True)
+
+    def fgc(self, hexc):
+        return self.pal.attr(hexc)
+
+    def rule(self, y, x, w):
+        if w <= 0:
+            return
+        s, mode = G.RULES[self.look["rule"]][1](w)
+        if mode == "dim":
+            self.put(y, x, s, self.dim)
+            return
+        cols = self.ramp if mode == "ramp" else self.fade
+        for i, ch in enumerate(s):
+            if ch != " ":
+                self.put(y, x + i, ch, cols[min(15, int(i / max(1, w - 1) * 15))])
+
+    def grad_text(self, y, x, text):
+        G.grad_rows(self.put, y, x, [text], self.ramp, self.look["gradient"])
+
+    def fade_bg(self, w):
+        steps = G.ramp([G.mix(self.hx["primary"], self.hx["bg"], 0.45), self.hx["bg"]], 10)
+        attrs = [self.pal.attr(self.hx["bright"], h, True) for h in steps]
+        return [attrs[min(9, int(i / max(1, w - 1) * 9))] for i in range(w)]
+
+    def cursor(self, y, x, now=None):
+        now = time.time() if now is None else now
+        frames = G.CURSORS[self.look["cursor"]][1]
+        if len(frames) == 2:
+            ch = frames[int(now * 2) % 2]
+        else:
+            ch = frames[int(now * 10) % len(frames)]
+        self.put(y, x, ch, self.acc)
+
+
+class App(K.Base):
+    NAME = "stylelab"
+    REVEAL = "decrypt"
+    FONT_STYLE = "round"
+    MIN = (110, 34)
+    TICK = 50
+
+    def __init__(self, scr, plain=False):
+        super().__init__(scr, plain)
+        self.picks = load_picks()
+        self.picks.setdefault(ALL, {})
+        cur = G.current_preset()
+        self.themes = [None] + [p for p in G.presets()]
+        self.theme_i = 0
+        self.cur_name = cur or "wallpaper"
+        self.drawer = 0
+        self.sel = 0
+        self.top = 0
+        self.mock = 0
+        self.full = False
+        self.pal = G.Pal(G.load_vals())
+        self.pal_key = None
+        self.jump()
+
+    # ── state ────────────────────────────────────────────────────────────
+    @property
+    def theme(self):
+        return self.themes[self.theme_i]
+
+    @property
+    def tkey(self):                       # picks key for the theme being previewed
+        return self.theme or self.cur_name
+
+    @property
+    def opts(self):
+        return list(DRAWERS[self.drawer][2].items())
+
+    def effective(self, d):
+        return (self.picks.get(self.tkey, {}).get(d) or self.picks[ALL].get(d) or TODAY[d])
+
+    def look(self):
+        lk = {d: self.effective(d) for d in DKEYS}
+        lk[DKEYS[self.drawer]] = self.opts[self.sel][0]
+        return lk
+
+    def jump(self):
+        cur = self.effective(DKEYS[self.drawer])
+        names = [n for n, _ in self.opts]
+        self.sel = names.index(cur) if cur in names else 0
+        self.top = max(0, self.sel - 6)
+
+    def save(self):
+        os.makedirs(STATE, exist_ok=True)
+        clean = {k: v for k, v in self.picks.items() if v}
+        with open(LAB_JSON + ".tmp", "w") as f:
+            json.dump(clean, f, indent=2)
+        os.replace(LAB_JSON + ".tmp", LAB_JSON)
+        with open(LAB_TXT, "w") as f:
+            f.write(export_text(self.picks))
+
+    def pick(self, key):
+        d = DKEYS[self.drawer]
+        name = self.opts[self.sel][0]
+        p = self.picks.setdefault(key, {})
+        label = "all themes" if key == ALL else key
+        if p.get(d) == name:
+            del p[d]
+            self.say(f"unpicked {d} for {label}", "yellow")
+        else:
+            p[d] = name
+            self.say(f"{label}: {d} = {name}", "green")
+        self.save()
+
+    def palette(self, look):
+        key = (self.theme, look["accent"])
+        if self.T and self.theme is None and self.T.mtime != getattr(self, "_seen_mtime", None):
+            self._seen_mtime = self.T.mtime
+            key = key + (self._seen_mtime,)
+            self.pal_key = None
+        if key != self.pal_key:
+            vals = G.load_vals(self.theme)
+            self.pal.reset(vals)
+            self.pal.base_bg = G.role(vals, "bg") if self.theme else None
+            self.pal_key = key
+        self.pal.begin_frame()
+
+    # ── drawing ──────────────────────────────────────────────────────────
+    def draw(self):
+        fr = self.frame()
+        if not fr:
+            return
+        H, W = fr
+        now = time.time()
+        look = self.look()
+        self.palette(look)
+        L = Lab(self, self.pal, look, self.theme or self.cur_name)
+
+        if self.full:
+            self.draw_preview(L, 0, 0, H - 2, W, now)
+        else:
+            LW = 44
+            self.draw_side(L, H, LW, now)
+            self.draw_preview(L, 0, LW + 1, H - 2, W - LW - 1, now)
+        self.footer([("←→", "drawer"), ("↑↓", "browse"), ("space", "pick, all themes"),
+                     ("p", "pick, this theme"), ("t T", "theme"), ("[ ]", "tool"), ("f", "full"),
+                     ("x", "unpick"), ("s", "surprise"), ("?", "help"), ("q", "quit")], H, W)
+        self.show()
+
+    def draw_side(self, L, H, LW, now):
+        self.banner(1, 2, None)
+        tname = self.theme or f"{self.cur_name} (yours)"
+        self.put(5, 2, "theme ", self.C["dim"])
+        self.put(5, 8, f"‹ {tname} ›", self.C["primary"] | curses.A_BOLD)
+        self.put(6, 2, f"{self.theme_i + 1}/{len(self.themes)} · t / T to flip, desktop untouched",
+                 self.C["dim"])
+        # drawer tabs, wrapped
+        y, x = 8, 2
+        for i, (k, title, _) in enumerate(DRAWERS):
+            w = len(title) + 2
+            if x + w > LW:
+                y, x = y + 1, 2
+            self.put(y, x, f" {title} ", self.chip() if i == self.drawer else self.C["dim"])
+            x += w + 1
+        top = y + 2
+        # accent swatch
+        self.put(top, 2, "accent ", self.C["dim"])
+        for i, a in enumerate(L.ramp):
+            self.put(top, 9 + i * 2, "██", a)
+        top += 2
+        bot = H - 7
+        rows = bot - top
+        opts = self.opts
+        d = DKEYS[self.drawer]
+        self.sel, self.top = self.clamp(self.sel, self.top, len(opts), rows)
+        mine = self.picks.get(self.tkey, {}).get(d)
+        every = self.picks[ALL].get(d)
+        for i, (name, spec) in enumerate(opts[self.top:self.top + rows]):
+            idx = self.top + i
+            on = idx == self.sel
+            mark, ma = " ", self.C["dim"]
+            if name == mine:
+                mark, ma = "●", self.C["primary"] | curses.A_BOLD
+            elif name == every:
+                mark, ma = "◆", self.C["secondary"] | curses.A_BOLD
+            self.put(top + i, 2, mark, ma)
+            self.put(top + i, 4, ("❯ " if on else "  ") + K.fit(name, 12),
+                     (self.C["fg"] | curses.A_BOLD) if on else self.C["variant"])
+            if name == TODAY[d]:
+                self.put(top + i, LW - 7, "today", self.C["tertiary"])
+        if len(opts) > rows:
+            self.put(bot, 4, f"{self.sel + 1}/{len(opts)}", self.C["dim"])
+        desc = opts[self.sel][1][0]
+        for j, line in enumerate(self.wrap(desc, LW - 4)[:3]):
+            self.put(H - 6 + j, 2, line, self.C["variant"])
+        s = "  ".join(f"{k}={v}" for k, v in self.picks[ALL].items())
+        self.put(H - 3, 2, K.fit(("◆ " + s) if s else "◆ no picks for all themes yet", LW - 2),
+                 self.C["secondary"] if s else self.C["dim"])
+
+    @staticmethod
+    def wrap(s, w):
+        out, line = [], ""
+        for word in s.split():
+            if len(line) + len(word) + 1 > w:
+                out.append(line)
+                line = word
+            else:
+                line = (line + " " + word).strip()
+        return out + [line] if line else out
+
+    def draw_preview(self, L, y0, x0, h, w, now):
+        look = L.look
+        L.x0, L.x1 = x0, x0 + w
+        if self.pal.base_bg:                         # another preset: paint its background
+            bga = self.pal.attr(self.pal.base_bg, self.pal.base_bg)
+            for r in range(h):
+                self.put(y0 + r, x0, " " * w, bga)
+        if not self.full:
+            for r in range(h):
+                self.put(y0 + r, x0 - 1, "│", self.C["dim"])
+        sp = G.SPACINGS[look["spacing"]][1]
+        mx = 2 + sp * 2
+        X, Wd = x0 + mx, w - mx * 2
+        name, sub, ptitle, rows, details = MOCKS[self.mock]
+
+        y = y0 + 1 + sp
+        brows = G.font_rows(name, look["font"])
+        if G.swidth(brows[0]) > Wd:
+            brows = G.font_rows(name, "slim")
+        G.grad_rows(L.put, y, X, brows, L.ramp, look["gradient"], now)
+        if look["cursor"] != "none":
+            L.cursor(y + len(brows) - 1, X + G.swidth(brows[-1]) + 1, now)
+        y += len(brows)
+        L.put(y, X, sub, L.dim)
+        y += 1 + sp
+        L.rule(y, X, Wd)
+        y += 1 + sp
+
+        status_h = 0 if look["status"] == "none" else 2
+        avail = (y0 + h) - y - status_h - 7 - sp * 2
+        ph = max(8, min(18, avail))
+        lw = int(Wd * 0.6)
+        iy, ix, ih, iw = G.FRAMES[look["frame"]][1](L, y, X, ph, lw, ptitle)
+        selected = int(now / 1.1) % len(rows)
+        step = 2 if sp > 1 else 1
+        for i, text in enumerate(rows):
+            if i * step >= ih:
+                break
+            G.SELECTS[look["select"]][1](L, iy + i * step, ix, iw, text, i == selected)
+
+        rx, rw = X + lw + 2 + sp, Wd - lw - 2 - sp
+        ty, tx, th, tw = G.FRAMES[look["frame"]][1](L, y, rx, ph, rw, "idle")
+        if look["texture"] != "none":
+            G.TEXTURES[look["texture"]][1](L, ty, tx, th, tw, now)
+        else:
+            L.put(ty + th // 2, tx + max(0, (tw - 14) // 2), "nothing queued", L.dim)
+        y += ph + sp
+
+        L.rule(y, X, Wd)
+        y += 1 + sp
+        for k, v, note in details:
+            L.put(y, X, f"{k:<7}", L.dim)
+            L.put(y, X + 8, v, L.fg)
+            L.put(y, X + 26, note, L.muted)
+            y += 1
+        n = 24
+        fill = int((0.5 + 0.5 * __import__("math").sin(now * 0.8)) * n)
+        L.put(y, X, "load   ", L.dim)
+        for i in range(n):
+            L.put(y, X + 8 + i, "▰" if i < fill else "▱", L.ramp_at(i / (n - 1)) if i < fill else L.faint)
+        y += 1 + sp
+
+        ky = y0 + h - 1 - status_h
+        cx = X
+        for k, lab in (("⏎", "open"), ("/", "search"), ("^d", "delete"), ("q", "quit")):
+            L.put(ky, cx, k, L.acc)
+            L.put(ky, cx + G.swidth(k) + 1, lab, L.dim)
+            cx += G.swidth(k) + len(lab) + 4
+        if status_h:
+            L.rule(y0 + h - 2, x0, w) if look["frame"] in ("lines", "hairline", "underline") else None
+            G.STATUSES[look["status"]][1](L, y0 + h - 1, x0 + 1, w - 2, name.lower(), now)
+
+    # ── loop ─────────────────────────────────────────────────────────────
+    def help(self):
+        lines = [
+            "Try looks on a pretend tool and keep the ones you like.",
+            "",
+            "←→  h l  tab       switch drawer (accent, gradient, font, frame ...)",
+            "↑↓  j k  pgup/dn   browse looks in the drawer",
+            "space / ⏎          pick for ALL themes (again = unpick)",
+            "p                  pick for THIS theme only (e.g. neon only on hackerman)",
+            "x                  unpick this drawer (this theme first, then all)",
+            "t / T              preview the next / previous theme preset",
+            "[ ]                switch the pretend tool",
+            "f                  full-width preview (hide the list)",
+            "s                  surprise: random look for this theme",
+            "e  /  y            show / copy what Claude gets",
+            "q  esc             save and quit",
+            "",
+            "● picked for this theme   ◆ picked for all themes   today = what tools use now",
+            "A this-theme pick beats an all-themes pick.",
+            "",
+            "Colours are never new: every accent is computed from the theme's own",
+            "palette (blends, deeper/brighter versions, or its opposite hue).",
+            "",
+            f"picks live in {LAB_TXT}",
+            'then tell Claude "build my stylelab picks".',
+        ]
+        self.pager("stylelab", lines)
+
+    def run(self):
+        self.intro(text="mixing gradients…", minimum=0.8)
+        while True:
+            self.draw()
+            ch = self.key()
+            if ch is None or ch == curses.KEY_RESIZE:
+                continue
+            n = len(self.opts)
+            if ch in ("q", "\x1b", "\x03"):
+                self.save()
+                return 0
+            elif ch in (curses.KEY_RIGHT, "l", "\t"):
+                self.drawer = (self.drawer + 1) % len(DRAWERS); self.jump()
+            elif ch in (curses.KEY_LEFT, "h", curses.KEY_BTAB):
+                self.drawer = (self.drawer - 1) % len(DRAWERS); self.jump()
+            elif ch in (curses.KEY_DOWN, "j"):
+                self.sel = (self.sel + 1) % n
+            elif ch in (curses.KEY_UP, "k"):
+                self.sel = (self.sel - 1) % n
+            elif ch == curses.KEY_NPAGE:
+                self.sel = min(n - 1, self.sel + 10)
+            elif ch == curses.KEY_PPAGE:
+                self.sel = max(0, self.sel - 10)
+            elif ch == "t":
+                self.theme_i = (self.theme_i + 1) % len(self.themes); self.jump()
+            elif ch == "T":
+                self.theme_i = (self.theme_i - 1) % len(self.themes); self.jump()
+            elif ch == "]":
+                self.mock = (self.mock + 1) % len(MOCKS)
+            elif ch == "[":
+                self.mock = (self.mock - 1) % len(MOCKS)
+            elif ch == "f":
+                self.full = not self.full
+            elif ch in (" ", "\n", "\r", curses.KEY_ENTER):
+                self.pick(ALL)
+            elif ch == "p":
+                self.pick(self.tkey)
+            elif ch == "x":
+                d = DKEYS[self.drawer]
+                if self.picks.get(self.tkey, {}).pop(d, None) or self.picks[ALL].pop(d, None):
+                    self.save(); self.say(f"unpicked {d}", "yellow"); self.jump()
+            elif ch == "s":
+                p = self.picks.setdefault(self.tkey, {})
+                for d, _, cat in DRAWERS:
+                    p[d] = random.choice(list(cat))
+                self.save(); self.jump(); self.say("surprise! x to undo a drawer", "green")
+            elif ch == "e":
+                self.pager("what Claude gets", export_text(self.picks).rstrip().split("\n"))
+            elif ch == "y":
+                self.save()
+                try:
+                    import subprocess
+                    subprocess.run(["wl-copy"], input=export_text(self.picks).encode(), timeout=3, check=True)
+                    self.say("copied · paste it to Claude", "green")
+                except Exception:
+                    self.say(f"no wl-copy · it's in {LAB_TXT}", "yellow")
+            elif ch in ("?", curses.KEY_F1):
+                self.help()
+
+
+def list_fn(a):
+    for k, title, cat in DRAWERS:
+        print(f"{title}:")
+        for n, spec in cat.items():
+            print(f"  {n:<11} {spec[0]}")
+    print()
+    print(export_text(load_picks()), end="")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(K.main(App, "try gradients, fonts, frames and textures per theme", list_fn=list_fn))

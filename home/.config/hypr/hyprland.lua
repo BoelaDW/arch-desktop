@@ -294,7 +294,7 @@ local mainMod = "SUPER" -- Sets "Windows" key as main modifier
 
 local closeWindowBind = hl.bind(mainMod .. " + W", hl.dsp.window.close())
 -- closeWindowBind:set_enabled(false)
-hl.bind(mainMod .. " + M", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/power-menu"))  -- power menu
+hl.bind(mainMod .. " + M", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/tui-float lightsout"))  -- power menu (lightsout)
 hl.bind(mainMod .. " + F", hl.dsp.exec_cmd("nautilus"))
 hl.bind(mainMod .. " + V", hl.dsp.window.float({ action = "toggle" }))
 hl.bind(mainMod .. " + RETURN", hl.dsp.exec_cmd(terminal))
@@ -304,17 +304,21 @@ hl.bind(mainMod .. " + J", hl.dsp.layout("togglesplit"))  -- toggle split direct
 -- Rice extras: launcher/lock/network/bluetooth/keybind-help/screenshot
 hl.bind(mainMod .. " + SPACE", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/liftoff-launch"))  -- app launcher (liftoff)
 hl.bind(mainMod .. " + L", hl.dsp.exec_cmd("hyprlock"))
-hl.bind(mainMod .. " + N", hl.dsp.exec_cmd("kitty --class floating-nmtui -e nmtui"))  -- network (nmtui)
-hl.bind(mainMod .. " + SHIFT + B", hl.dsp.exec_cmd("blueman-manager"))
-hl.bind(mainMod .. " + K", hl.dsp.exec_cmd("~/.local/bin/keybinds-menu.sh"))  -- this cheatsheet
+hl.bind(mainMod .. " + N", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/airwave-launch"))  -- network (airwave)
+hl.bind(mainMod .. " + SHIFT + B", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/tui-float bluewave"))  -- bluetooth (bluewave)
+hl.bind(mainMod .. " + K", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/tui-float keymap"))  -- this cheatsheet (keymap)
 hl.bind(mainMod .. " + A", hl.dsp.exec_cmd("kitty --class claude -e claude"))  -- Claude Code
 hl.bind(mainMod .. " + C", hl.dsp.exec_cmd("__HOME__/.local/opt/freecad/freecad"))  -- FreeCAD
 hl.bind(mainMod .. " + E", hl.dsp.exec_cmd("orca-slicer"))
 hl.bind(mainMod .. " + B", hl.dsp.exec_cmd("firefox"))
 hl.bind(mainMod .. " + X", hl.dsp.exec_cmd("localsend"))
 hl.bind(mainMod .. " + R", hl.dsp.exec_cmd("kitty --class floating-rmpc -e rmpc"))  -- music (rmpc)
-hl.bind(mainMod .. " + SHIFT + V", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/clip-menu"))  -- clipboard history
-hl.bind(mainMod .. " + SHIFT + T", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/theme menu"))  -- theme picker
+hl.bind(mainMod .. " + SHIFT + V", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/tui-float pasteboard"))  -- clipboard history (pasteboard)
+hl.bind(mainMod .. " + I", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/inkwell-launch"))  -- writing (inkwell)
+hl.bind(mainMod .. " + SHIFT + N", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/tui-float jot"))  -- quick notes (jot)
+hl.bind(mainMod .. " + SHIFT + T", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/tui-float palette"))  -- theme picker (palette)
+hl.bind(mainMod .. " + SHIFT + W", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/tui-float skywatch"))  -- live sky + weather (skywatch)
+hl.bind(mainMod .. " + SHIFT + P", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/tui-float press"))  -- print documents (press)
 hl.bind(mainMod .. " + SHIFT + Z", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/screensaver-launch"))  -- screensaver
 hl.bind(mainMod .. " + T", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/toolbox-launch"))  -- toolbox: every installed command
 hl.bind("Print", hl.dsp.exec_cmd(os.getenv("HOME") .. "/.local/bin/screenshot-region"))  -- region screenshot
@@ -424,6 +428,46 @@ hl.window_rule({
     fullscreen = true,
 })
 
+-- belt centre distance calculator (beltline, opened via ~/.local/bin/tui-float)
+hl.window_rule({
+    name  = "float-beltline",
+    match = { class = "^(floating-beltline)$" },
+
+    float  = true,
+    size   = "1150 820",
+    center = true,
+})
+
+-- print documents (press, opened via ~/.local/bin/tui-float, SUPER+SHIFT+P)
+hl.window_rule({
+    name  = "float-press",
+    match = { class = "^(floating-press)$" },
+
+    float  = true,
+    size   = "1300 800",
+    center = true,
+})
+
+-- quick notes (jot, opened via ~/.local/bin/tui-float, SUPER+SHIFT+N)
+hl.window_rule({
+    name  = "float-jot",
+    match = { class = "^(floating-jot)$" },
+
+    float  = true,
+    size   = "1200 720",
+    center = true,
+})
+
+-- live ASCII sky + weather (skywatch, opened via ~/.local/bin/tui-float, SUPER+SHIFT+W)
+hl.window_rule({
+    name  = "float-skywatch",
+    match = { class = "^(floating-skywatch)$" },
+
+    float  = true,
+    size   = "1300 760",
+    center = true,
+})
+
 -- toolbox menu (~/.local/bin/toolbox-launch, SUPER+T)
 hl.window_rule({
     name  = "float-toolbox",
@@ -444,13 +488,81 @@ hl.window_rule({
     center = true,
 })
 
--- keep the nmtui terminal floating and centered
+-- power menu (lightsout, opened via ~/.local/bin/tui-float)
 hl.window_rule({
-    name  = "float-nmtui",
-    match = { class = "^(floating-nmtui)$" },
+    name  = "float-lightsout",
+    match = { class = "^(floating-lightsout)$" },
 
     float  = true,
-    size   = "800 500",
+    size   = "900 420",
+    center = true,
+})
+
+-- clipboard history (pasteboard, opened via ~/.local/bin/tui-float)
+hl.window_rule({
+    name  = "float-pasteboard",
+    match = { class = "^(floating-pasteboard)$" },
+
+    float  = true,
+    size   = "1150 680",
+    center = true,
+})
+
+-- keybind cheatsheet (keymap, opened via ~/.local/bin/tui-float)
+hl.window_rule({
+    name  = "float-keymap",
+    match = { class = "^(floating-keymap)$" },
+
+    float  = true,
+    size   = "1250 760",
+    center = true,
+})
+
+-- bluetooth (bluewave, opened via ~/.local/bin/tui-float)
+hl.window_rule({
+    name  = "float-bluewave",
+    match = { class = "^(floating-bluewave)$" },
+
+    float  = true,
+    size   = "1050 600",
+    center = true,
+})
+
+-- theme picker (palette, opened via ~/.local/bin/tui-float)
+hl.window_rule({
+    name  = "float-palette",
+    match = { class = "^(floating-palette)$" },
+
+    float  = true,
+    size   = "1150 720",
+    center = true,
+})
+
+hl.window_rule({
+    name  = "float-stylebook",
+    match = { class = "^(floating-stylebook)$" },
+
+    float  = true,
+    size   = "1300 820",
+    center = true,
+})
+
+hl.window_rule({
+    name  = "float-stylelab",
+    match = { class = "^(floating-stylelab)$" },
+
+    float  = true,
+    size   = "1500 920",
+    center = true,
+})
+
+-- airwave network manager (~/.local/bin/airwave-launch, SUPER+N)
+hl.window_rule({
+    name  = "float-airwave",
+    match = { class = "^(floating-airwave|floating-nmtui)$" },
+
+    float  = true,
+    size   = "1150 680",
     center = true,
 })
 

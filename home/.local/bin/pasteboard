@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+"""
+pasteboard - clipboard history (SUPER+SHIFT+V), on top of cliphist.
+
+  pasteboard           the menu (tui-float pasteboard opens it floating)
+  pasteboard --plain   no animations
+  pasteboard --list    print the history and exit
+
+Type to search. ⏎ puts the entry back on the clipboard and closes. The right
+pane previews the whole entry: text wrapped with line/word counts, a swatch
+for colour codes, the picture itself for images (inside kitty).
+^d deletes an entry, ^w wipes the whole history, ^t shows/hides duplicates.
+"""
+import curses
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K
+
+IMG_RE = re.compile(r"\[\[ binary data (?P<size>[\d.]+ \w+) (?P<fmt>\w+) (?P<dims>\d+x\d+) \]\]")
+HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+URL_RE = re.compile(r"^https?://\S+$")
+PATH_RE = re.compile(r"^(~|/)[^\n]*$")
+CACHE = os.path.join(os.environ.get("XDG_RUNTIME_DIR", tempfile.gettempdir()), "pasteboard")
+
+I_TEXT = ""
+I_IMG = ""
+I_LINK = ""
+I_PATH = ""
+I_CODE = ""
+I_COLOR = ""
+
+
+def cliphist(*args, inp=None):
+    try:
+        p = subprocess.run(["cliphist", *args], input=inp, capture_output=True, timeout=10)
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return 1, b""
+
+
+class Entry:
+    __slots__ = ("line", "id", "preview", "img", "kind", "_full", "_file")
+
+    def __init__(self, line):
+        self.line = line
+        cid, _, prev = line.partition("\t")
+        self.id = cid
+        self.preview = prev
+        self.img = IMG_RE.search(prev)
+        self._full = None
+        self._file = None
+        p = prev.strip()
+        if self.img:
+            self.kind = "img"
+        elif HEX_RE.match(p):
+            self.kind = "color"
+        elif URL_RE.match(p):
+            self.kind = "link"
+        elif PATH_RE.match(p) and "\n" not in p and len(p) < 300:
+            self.kind = "path"
+        elif any(t in p for t in ("def ", "{", "};", "#!/", "import ", "=>", "</")):
+            self.kind = "code"
+        else:
+            self.kind = "text"
+
+    @property
+    def icon(self):
+        return {"img": I_IMG, "color": I_COLOR, "link": I_LINK, "path": I_PATH,
+                "code": I_CODE}.get(self.kind, I_TEXT)
+
+    def full(self):
+        if self._full is None:
+            if self.img:
+                self._full = ""
+            else:
+                rc, out = cliphist("decode", inp=self.line.encode())
+                self._full = out.decode("utf-8", "replace") if rc == 0 else self.preview
+        return self._full
+
+    def file(self):
+        if self._file is None and self.img:
+            os.makedirs(CACHE, exist_ok=True)
+            path = os.path.join(CACHE, f"{self.id}.{self.img['fmt']}")
+            if not os.path.exists(path):
+                rc, out = cliphist("decode", inp=self.line.encode())
+                if rc == 0:
+                    with open(path, "wb") as f:
+                        f.write(out)
+            self._file = path if os.path.exists(path) else ""
+        return self._file
+
+
+def load():
+    rc, out = cliphist("list")
+    if rc:
+        return None
+    return [Entry(l) for l in out.decode("utf-8", "replace").splitlines() if "\t" in l]
+
+
+class App(K.Base):
+    NAME = "pasteboard"
+    REVEAL = "glitch"          # stylebook picks (2026-11-29)
+    IDLE = "glitch"
+    FONT_STYLE = "round"
+    BANNER_COLOR = "mono"
+    SPINNER = "|/-\\"
+    LOADER = "blocks"
+    SELECT = "arrow"
+    CHIPS = "trailing"
+    ENTRANCE = "flash"
+    MIN = (70, 16)
+
+    def __init__(self, scr, plain):
+        super().__init__(scr, plain)
+        self.entries = None
+        self.query = ""
+        self.sel = self.top = 0
+        self.dupes = False
+        self.swatch = None
+
+    def visible(self):
+        q = self.query.lower().split()
+        seen, out = set(), []
+        for e in self.entries or []:
+            key = e.preview.strip()
+            if not self.dupes:
+                if key in seen:
+                    continue
+                seen.add(key)
+            hay = e.preview.lower()
+            if all(w in hay for w in q):
+                out.append(e)
+        return out
+
+    # ── drawing ──────────────────────────────────────────────────────────
+    def draw(self):
+        fr = self.frame()
+        if not fr:
+            return []
+        H, W = fr
+        self.banner(0, 2)
+        bx = self.banner_w + 5
+        es = self.entries or []
+        n_img = sum(1 for e in es if e.img)
+        self.put(0, bx, f"{len(es)}", self.C["primary"] | curses.A_BOLD)
+        self.put(0, bx + len(str(len(es))) + 1, "entries", self.C["dim"])
+        x = bx + len(str(len(es))) + 10
+        self.put(0, x, f"{n_img}", self.C["secondary"] | curses.A_BOLD)
+        self.put(0, x + len(str(n_img)) + 1, "images", self.C["dim"])
+        self.put(1, bx, "duplicates shown" if self.dupes else "duplicates hidden", self.C["dim"])
+
+        blink = "▏" if self.plain or int(time.time() * 2) % 2 else " "
+        self.put(4, 2, "❯ ", self.C["primary"] | curses.A_BOLD)
+        if self.query:
+            self.put(4, 4, self.query + blink, self.C["fg"] | curses.A_BOLD)
+        else:
+            self.put(4, 4, blink + "type to search your clipboard…", self.C["dim"])
+        vis = self.visible()
+        cnt = f"{len(vis)} shown"
+        self.put(4, W - len(cnt) - 2, cnt, self.C["dim"])
+        self.put(5, 0, "─" * W, self.C["dim"])
+
+        lw = max(36, W * 45 // 100)
+        rows = H - 8
+        self.sel, self.top = self.clamp(self.sel, self.top, len(vis), rows)
+        for i, e in enumerate(vis[self.top:self.top + rows]):
+            if not self.rowin(i):
+                continue
+            on = self.top + i == self.sel
+            y = 6 + i
+            self.rowfill(y, 1, lw - 1, on)
+            self.rowmark(y, 1, on)
+            col = {"img": "secondary", "color": "tertiary", "link": "blue", "path": "yellow",
+                   "code": "green"}.get(e.kind, "dim")
+            self.put(y, 3, e.icon, self.rowattr(self.C[col], on))
+            label = (f"image · {e.img['fmt']} {e.img['dims']} · {e.img['size']}" if e.img
+                     else " ".join(e.preview.split()))
+            self.put(y, 6, K.fit(label, lw - 7), self.rowattr(self.C["fg"] | (curses.A_BOLD if on else 0), on))
+        if not vis:
+            if self.entries is None:
+                self.put(8, 6, "(·_·)  cliphist isn't answering", self.C["error"])
+            elif self.query:
+                self.put(8, 6, f"(·_·)  nothing matches “{self.query}”", self.C["dim"])
+            else:
+                self.put(8, 6, "(  ¨ )  the clipboard history is empty", self.C["dim"])
+        for y in range(6, H - 2):
+            self.put(y, lw + 1, "│", self.C["dim"])
+        pane = (lw + 3, 6, W - lw - 5, H - 9)
+        if vis:
+            self.preview(vis[self.sel], *pane)
+        else:
+            self.img.clear()
+        self.footer([("⏎", "copy"), ("^d", "delete"), ("^w", "wipe all"), ("^t", "duplicates"),
+                     ("esc", "clear/quit")], H, W)
+        self.show()
+        return vis
+
+    def preview(self, e, x, y, w, h):
+        if e.img:
+            self.put(y, x, f"{I_IMG}  {e.img['fmt'].upper()} image", self.C["secondary"] | curses.A_BOLD)
+            self.put(y + 1, x, f"{e.img['dims']} px · {e.img['size']}", self.C["dim"])
+            if self.img.enabled:
+                if not self._modal and self.img.show(e.file(), x, y + 3, w, h - 3):
+                    self.scr.redrawwin()     # icat moved the cursor: repaint text cleanly
+            else:
+                self.put(y + 3, x, "(open in kitty to see the picture)", self.C["dim"])
+            return
+        self.img.clear()
+        text = e.full()
+        words = len(text.split())
+        lines = text.count("\n") + 1
+        head = {"color": "colour", "link": "link", "path": "path", "code": "code"}.get(e.kind, "text")
+        self.put(y, x, f"{e.icon}  {head}", self.C["primary"] | curses.A_BOLD)
+        self.put(y + 1, x, f"{len(text)} chars · {words} words · {lines} line{'s' if lines != 1 else ''}",
+                 self.C["dim"])
+        top = y + 3
+        if e.kind == "color":
+            hexv = HEX_RE.match(text.strip()).group(1)
+            attr = self.colour_attr(hexv)
+            for r in range(3):
+                self.put(top + r, x, " " * min(w, 24), attr)
+            rgb = tuple(int(hexv[i:i + 2], 16) for i in (0, 2, 4))
+            self.put(top + 4, x, f"#{hexv.lower()}  ·  rgb{rgb}", self.C["fg"])
+            return
+        wrapped = []
+        for ln in text.split("\n"):
+            wrapped += K.wrap(ln.expandtabs(4), w) or [""]
+            if len(wrapped) > h:
+                break
+        a = self.C["green"] if e.kind == "code" else self.C["fg"]
+        for i, ln in enumerate(wrapped[:h - 3]):
+            self.put(top + i, x, ln, a)
+        if len(wrapped) > h - 3:
+            self.put(top + h - 3, x, "…", self.C["dim"])
+
+    def colour_attr(self, hexv):
+        """A one-off colour pair for the swatch (slot 250 is ours)."""
+        if self.swatch != hexv and curses.can_change_color() and curses.COLORS >= 256:
+            r, g, b = (int(hexv[i:i + 2], 16) for i in (0, 2, 4))
+            try:
+                curses.init_color(250, r * 1000 // 255, g * 1000 // 255, b * 1000 // 255)
+                curses.init_pair(250, 250, 250)
+                self.swatch = hexv
+            except curses.error:
+                return self.C["fg"] | curses.A_REVERSE
+        return curses.color_pair(250) if self.swatch == hexv else self.C["fg"] | curses.A_REVERSE
+
+    # ── actions ──────────────────────────────────────────────────────────
+    def copy(self, e):
+        rc, out = cliphist("decode", inp=e.line.encode())
+        if rc:
+            self.say("couldn't decode that entry", "red")
+            return None
+        args = ["wl-copy"] + (["--type", f"image/{e.img['fmt']}"] if e.img else [])
+
+        def after():
+            subprocess.run(args, input=out)
+            return 0
+        return after
+
+    def delete(self, e):
+        rc, _ = cliphist("delete", inp=e.line.encode())
+        if rc == 0:
+            self.entries = [x for x in self.entries if x.line != e.line]
+            self.say("deleted", "yellow")
+        else:
+            self.say("couldn't delete it", "red")
+
+    def run(self):
+        res = {}
+        threading.Thread(target=lambda: res.update(e=load()), daemon=True).start()
+
+        def ink(y, W, t):     # a little clipboard filling with lines
+            n = int(t * 14) % 8
+            lines = ["╭──┴┴──╮"] + ["│" + ("▬▬▬▬▬▬" if i < n else "      ") + "│" for i in range(3)] + ["╰──────╯"]
+            for i, l in enumerate(lines[:4]):
+                self.center(y + i, l, self.C["secondary"])
+
+        self.intro(lambda: "e" in res, ink, "reading the clipboard history…", minimum=0.5)
+        self.entries = res.get("e")
+        while True:
+            vis = self.draw()
+            ch = self.key()
+            if ch is None:
+                continue
+            cur = vis[self.sel] if vis else None
+            H, _ = self.scr.getmaxyx()
+            if ch == curses.KEY_RESIZE:
+                self.wipe()
+            elif ch == "\x03":
+                return None
+            elif ch == "\x1b":
+                if self.query:
+                    self.query, self.sel = "", 0
+                else:
+                    self.img.clear()
+                    return None
+            elif ch in ("\n", "\r", curses.KEY_ENTER) and cur:
+                r = self.copy(cur)
+                if r:
+                    self.img.clear()
+                    return r
+            elif ch in (curses.KEY_DOWN, "\x0e"):
+                self.sel += 1
+            elif ch in (curses.KEY_UP, "\x10"):
+                self.sel = max(0, self.sel - 1)
+            elif ch == curses.KEY_NPAGE:
+                self.sel += H - 9
+            elif ch == curses.KEY_PPAGE:
+                self.sel = max(0, self.sel - (H - 9))
+            elif ch == curses.KEY_HOME:
+                self.sel = 0
+            elif ch == curses.KEY_END:
+                self.sel = len(vis) - 1
+            elif ch in ("\x04", curses.KEY_DC) and cur:
+                self.delete(cur)
+            elif ch == "\x17":
+                if self.entries and self.confirm(f"wipe all {len(self.entries)} clipboard entries?"):
+                    cliphist("wipe")
+                    self.entries = []
+                    self.say("history wiped", "yellow")
+            elif ch == "\x14":
+                self.dupes = not self.dupes
+                self.sel = 0
+            elif ch in ("\x7f", "\b", curses.KEY_BACKSPACE):
+                self.query = self.query[:-1]
+                self.sel = 0
+            elif ch == "\x15":
+                self.query, self.sel = "", 0
+            elif isinstance(ch, str) and ch.isprintable():
+                self.query += ch
+                self.sel = 0
+
+
+def list_mode(_a):
+    es = load()
+    if es is None:
+        print("cliphist isn't answering", file=sys.stderr)
+        return 1
+    for e in es:
+        print(f"{e.id:>5}  {' '.join(e.preview.split())[:100]}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(K.main(App, "Clipboard history on top of cliphist.", list_fn=list_mode))

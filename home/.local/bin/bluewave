@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""
+bluewave - bluetooth manager TUI (SUPER+SHIFT+B / waybar bluetooth click).
+
+  bluewave           the menu (tui-float bluewave opens it floating)
+  bluewave --plain   no animations
+  bluewave --list    print known devices and exit
+
+Talks to BlueZ through bluetoothctl. Lists connected, paired and nearby
+devices with their type, battery and signal. ⏎ connects / disconnects (and
+pairs + trusts a new device first), r scans for nearby devices, f forgets one,
+t toggles trust, p switches the adapter on/off, v makes this PC visible.
+"""
+import curses
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K
+
+I_BT = "\U000f00af"
+I_BT_ON = "\U000f00b1"
+I_BT_OFF = "\U000f00b2"
+ICON = {"audio-headset": "\U000f02cb", "audio-headphones": "\U000f02cb", "audio-card": "\U000f04c3",
+        "input-gaming": "\U000f02b4", "input-keyboard": "\U000f030c", "input-mouse": "\U000f037d",
+        "input-tablet": "\U000f04f7", "phone": "\U000f03f2", "computer": "\U000f07c0",
+        "camera-video": "\U000f0567", "printer": "\U000f042a"}
+KIND = {"audio-headset": "headset", "audio-headphones": "headphones", "audio-card": "speaker",
+        "input-gaming": "game controller", "input-keyboard": "keyboard", "input-mouse": "mouse",
+        "input-tablet": "tablet", "phone": "phone", "computer": "computer"}
+SERVICES = {"0000110b": "audio sink", "0000110a": "audio source", "0000111e": "hands-free",
+            "00001108": "headset", "00001124": "input (HID)", "0000110e": "media remote",
+            "0000180f": "battery", "00001812": "input (BLE)", "0000111f": "hands-free gateway"}
+
+
+def btctl(*args, timeout=10):
+    try:
+        p = subprocess.run(["bluetoothctl", *args], capture_output=True, text=True, timeout=timeout)
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out"
+    except FileNotFoundError:
+        return 127, "", "bluetoothctl isn't installed"
+
+
+class Dev:
+    def __init__(self, mac, name):
+        self.mac, self.name = mac, name
+        self.icon = ""
+        self.paired = self.trusted = self.connected = self.blocked = False
+        self.battery = None
+        self.rssi = None
+        self.services = []
+
+    @property
+    def glyph(self):
+        return ICON.get(self.icon, I_BT)
+
+    @property
+    def kind(self):
+        return KIND.get(self.icon, self.icon.replace("-", " ") or "device")
+
+    @property
+    def unnamed(self):
+        return self.name.replace("-", ":") == self.mac
+
+
+def info(mac):
+    _, out, _ = btctl("info", mac)
+    f = {}
+    services = []
+    for line in out.splitlines():
+        line = line.strip()
+        k, _, v = line.partition(": ")
+        if k == "UUID":
+            m = re.search(r"\((\w{8})-", v)
+            if m and m.group(1) in SERVICES:
+                services.append(SERVICES[m.group(1)])
+        elif k and k not in f:
+            f[k] = v
+    return f, services
+
+
+def gather():
+    d = {"ok": True, "powered": False, "discovering": False, "discoverable": False,
+         "name": "", "devices": [], "error": None}
+    rc, out, err = btctl("show")
+    if rc == 127 or "No default controller" in out + err:
+        d["ok"] = False
+        d["error"] = "no bluetooth adapter" if rc != 127 else err
+        return d
+    for line in out.splitlines():
+        k, _, v = line.strip().partition(": ")
+        if k == "Powered":
+            d["powered"] = v == "yes"
+        elif k == "Discovering":
+            d["discovering"] = v == "yes"
+        elif k == "Discoverable":
+            d["discoverable"] = v == "yes"
+        elif k == "Alias":
+            d["name"] = v
+    _, out, _ = btctl("devices")
+    for line in out.splitlines()[:60]:
+        m = re.match(r"Device (\S+) (.*)", line)
+        if not m:
+            continue
+        dv = Dev(m.group(1), m.group(2))
+        f, dv.services = info(dv.mac)
+        dv.icon = f.get("Icon", "")
+        dv.paired = f.get("Paired") == "yes"
+        dv.trusted = f.get("Trusted") == "yes"
+        dv.connected = f.get("Connected") == "yes"
+        dv.blocked = f.get("Blocked") == "yes"
+        bm = re.search(r"\((\d+)\)", f.get("Battery Percentage", ""))
+        dv.battery = int(bm.group(1)) if bm else None
+        rm = re.match(r"-?\d+", f.get("RSSI", "").split()[0] if f.get("RSSI") else "")
+        dv.rssi = int(rm.group(0)) if rm else None
+        if dv.unnamed and not dv.paired:
+            continue
+        d["devices"].append(dv)
+    return d
+
+
+class App(K.Base):
+    NAME = "bluewave"
+    REVEAL = "glitch"          # stylebook picks (2026-11-29)
+    IDLE = "glitch"
+    FONT_STYLE = "round"
+    BANNER_COLOR = "mono"
+    SPINNER = "|/-\\"
+    LOADER = "blocks"
+    SELECT = "arrow"
+    CHIPS = "trailing"
+    ENTRANCE = "flash"
+    MIN = (70, 16)
+
+    def __init__(self, scr, plain):
+        super().__init__(scr, plain)
+        self.data = None
+        self.sel = self.top = 0
+        self.busy = None
+        self.scan_until = 0.0
+        self.poke = threading.Event()
+
+    # ── background ───────────────────────────────────────────────────────
+    def poller(self):
+        while True:
+            self.data = gather()
+            self.poke.wait(1.5 if self.scanning else 3.0)
+            self.poke.clear()
+
+    @property
+    def scanning(self):
+        return time.time() < self.scan_until
+
+    def scan(self):
+        d = self.data
+        if not d or not d["powered"]:
+            self.say("bluetooth is off — p switches it on", "yellow")
+            return
+        if self.scanning:
+            return
+        self.scan_until = time.time() + 15
+        threading.Thread(target=lambda: btctl("--timeout", "15", "scan", "on", timeout=20),
+                         daemon=True).start()
+
+    def action(self, text, fn):
+        if self.busy:
+            self.say("hang on, still working…", "yellow")
+            return
+
+        def go():
+            try:
+                ok, m = fn()
+            except Exception as ex:
+                ok, m = False, str(ex)
+            self.busy = None
+            self.say(m, "green" if ok else "red")
+            self.poke.set()
+        self.busy = (text, time.time())
+        threading.Thread(target=go, daemon=True).start()
+
+    # ── views ────────────────────────────────────────────────────────────
+    def sections(self):
+        d = self.data
+        if not d:
+            return []
+        devs = d["devices"]
+        conn = [x for x in devs if x.connected]
+        paired = sorted([x for x in devs if x.paired and not x.connected], key=lambda x: x.name.lower())
+        near = sorted([x for x in devs if not x.paired and not x.connected],
+                      key=lambda x: -(x.rssi if x.rssi is not None else -200))
+        items = []
+        for title, group in (("connected", conn), ("paired", paired), ("nearby", near)):
+            if group:
+                items.append(title)
+                items += group
+        return items
+
+    def battery_bar(self, pct, n=5):
+        lit = round(pct / 100 * n)
+        col = self.C["green"] if pct > 50 else self.C["yellow"] if pct > 20 else self.C["red"]
+        return "▰" * lit, "▱" * (n - lit), col
+
+    def signal(self, rssi):
+        if rssi is None:
+            return "", self.C["dim"]
+        n = 4 if rssi > -55 else 3 if rssi > -67 else 2 if rssi > -80 else 1
+        col = self.C["green"] if n >= 3 else self.C["yellow"] if n == 2 else self.C["red"]
+        return "▂▄▆█"[:n], col
+
+    # ── drawing ──────────────────────────────────────────────────────────
+    def draw(self):
+        fr = self.frame()
+        if not fr:
+            return []
+        H, W = fr
+        d = self.data
+        self.banner(0, 2)
+        bx = self.banner_w + 5
+        if self.busy:
+            text, t0 = self.busy
+            k = int((time.time() - t0) * 7) % 5        # rings pulse out of the bluetooth glyph
+            rings = "".join("(" if i >= 4 - k else " " for i in range(4)) + f" {I_BT} " + \
+                    "".join(")" if i < k else " " for i in range(4))
+            self.put(0, bx, rings, self.C["secondary"] | curses.A_BOLD)
+            self.put(0, bx + 13, K.fit(text, W - bx - 15), self.C["fg"] | curses.A_BOLD)
+        elif not d or not d["ok"]:
+            self.put(0, bx, f"{I_BT_OFF}  {(d or {}).get('error') or 'asking bluez…'}", self.C["error"] | curses.A_BOLD)
+        elif not d["powered"]:
+            self.put(0, bx, f"{I_BT_OFF}  bluetooth is off", self.C["yellow"] | curses.A_BOLD)
+        else:
+            nconn = sum(1 for x in d["devices"] if x.connected)
+            self.put(0, bx, I_BT_ON if nconn else I_BT, self.C["secondary"] | curses.A_BOLD)
+            self.put(0, bx + 3, d["name"], self.C["fg"] | curses.A_BOLD)
+            self.put(0, bx + 4 + K.swidth(d["name"]), f"· {nconn} connected", self.C["dim"])
+        if d and d["ok"]:
+            vis = "visible to others" if d["discoverable"] else "hidden from others"
+            self.put(1, bx, vis, self.C["yellow"] if d["discoverable"] else self.C["dim"])
+            if self.scanning:
+                t = time.time()
+                ring = "".join("●" if i == int(t * 8) % 6 else "·" for i in range(6))
+                self.put(1, bx + len(vis) + 3, f"scanning {ring} {int(self.scan_until - t)}s",
+                         self.C["secondary"])
+        self.put(3, 0, "─" * W, self.C["dim"])
+
+        items = self.sections()
+        sel_idx = [i for i, it in enumerate(items) if not isinstance(it, str)]
+        lw = max(40, W * 52 // 100) if W >= 96 else W - 1
+        rows = H - 6
+        self.sel = max(0, min(self.sel, len(sel_idx) - 1)) if sel_idx else 0
+        ci = sel_idx[self.sel] if sel_idx else 0
+        if ci < self.top:
+            self.top = max(0, ci - 1)
+        if ci >= self.top + rows:
+            self.top = ci - rows + 1
+        cur = items[ci] if sel_idx else None
+        for r, it in enumerate(items[self.top:self.top + rows]):
+            if not self.rowin(r):
+                continue
+            y = 4 + r
+            if isinstance(it, str):
+                col = {"connected": "green", "paired": "primary", "nearby": "secondary"}[it]
+                self.put(y, 2, it, self.C[col] | curses.A_BOLD)
+                self.put(y, 3 + len(it), "─" * (lw - len(it) - 4), self.C["dim"])
+                continue
+            on = it is cur
+            self.rowfill(y, 1, lw - 1, on)
+            self.rowmark(y, 1, on)
+            self.put(y, 3, it.glyph, self.rowattr(self.C["green"] if it.connected else self.C["secondary"], on))
+            self.put(y, 6, K.fit(it.name, lw - 22), self.rowattr(self.C["fg"] | (curses.A_BOLD if on or it.connected else 0), on))
+            if it.battery is not None:
+                lit, unlit, col = self.battery_bar(it.battery)
+                self.put(y, lw - 14, lit, self.rowattr(col, on))
+                self.put(y, lw - 14 + len(lit), unlit, self.rowattr(self.C["dim"], on))
+                self.put(y, lw - 8, f"{it.battery:>3}%", self.rowattr(col, on))
+            elif not it.paired:
+                bars, col = self.signal(it.rssi)
+                self.put(y, lw - 8, bars, self.rowattr(col, on))
+        if not items:
+            self.empty(d, 6)
+        if lw < W - 1:
+            for y in range(4, H - 2):
+                self.put(y, lw + 1, "│", self.C["dim"])
+            if cur:
+                self.detail(cur, 4, lw + 3, W - lw - 4)
+        self.footer([("⏎", "connect"), ("r", "scan"), ("f", "forget"), ("t", "trust"),
+                     ("p", "power"), ("v", "visible"), ("q", "quit")], H, W)
+        self.show()
+        return [items[i] for i in sel_idx]
+
+    def empty(self, d, y):
+        if not d:
+            return
+        if not d["ok"]:
+            self.put(y, 6, "(·_·)  " + (d["error"] or "no adapter"), self.C["error"])
+        elif not d["powered"]:
+            self.put(y, 6, f"{I_BT_OFF}  the adapter is off — press p", self.C["yellow"])
+        else:
+            self.put(y, 6, "((  ))  no devices yet — r scans for nearby ones", self.C["dim"])
+
+    def kv(self, y, x, w, k, v, col=None):
+        self.put(y, x, f"{k:<10}", self.C["dim"])
+        self.put(y, x + 10, K.fit(str(v), w - 10), col or self.C["fg"])
+
+    def detail(self, dv, y, x, w):
+        self.put(y, x, f"{dv.glyph}  ", self.C["secondary"])
+        self.put(y, x + 3, K.fit(dv.name, w - 3), self.C["primary"] | curses.A_BOLD)
+        y += 2
+        self.kv(y, x, w, "type", dv.kind)
+        state = "connected" if dv.connected else "paired" if dv.paired else "not paired"
+        self.kv(y + 1, x, w, "state", state, self.C["green"] if dv.connected else None)
+        self.kv(y + 2, x, w, "trusted", "yes — reconnects by itself" if dv.trusted else "no",
+                None if dv.trusted else self.C["dim"])
+        self.kv(y + 3, x, w, "address", dv.mac, self.C["dim"])
+        yy = y + 4
+        if dv.battery is not None:
+            lit, unlit, col = self.battery_bar(dv.battery, 12)
+            self.put(yy, x, "battery   ", self.C["dim"])
+            self.put(yy, x + 10, lit, col)
+            self.put(yy, x + 10 + len(lit), unlit, self.C["dim"])
+            self.put(yy, x + 23, f"{dv.battery}%", col)
+            yy += 1
+        if dv.rssi is not None:
+            bars, col = self.signal(dv.rssi)
+            self.kv(yy, x, w, "signal", f"{bars}  {dv.rssi} dBm", col)
+            yy += 1
+        if dv.services:
+            self.kv(yy, x, w, "does", ", ".join(dict.fromkeys(dv.services)))
+            yy += 1
+        yy += 1
+        if dv.connected:
+            hint = "⏎ disconnect · t trust · f forget"
+        elif dv.paired:
+            hint = "⏎ connect · t trust · f forget"
+        else:
+            hint = "⏎ pair, trust and connect"
+            self.put(yy + 1, x, K.fit("put the device in pairing mode first", w), self.C["dim"])
+        self.put(yy, x, K.fit(hint, w), self.C["dim"])
+
+    # ── actions ──────────────────────────────────────────────────────────
+    @staticmethod
+    def _res(rc, out, err, ok_msg):
+        text = (out + err).strip().splitlines()
+        if rc == 0 and not any("Failed" in l or "Error" in l for l in text):
+            return True, ok_msg
+        bad = next((l for l in text if "Failed" in l or "Error" in l), text[-1] if text else "failed")
+        bad = re.sub(r"org\.bluez\.Error\.", "", bad)
+        return False, bad.strip()
+
+    def toggle(self, dv):
+        if dv.connected:
+            self.action(f"disconnecting {dv.name}…",
+                        lambda: self._res(*btctl("disconnect", dv.mac, timeout=20), f"{dv.name} disconnected"))
+        elif dv.paired:
+            self.action(f"connecting {dv.name}…",
+                        lambda: self._res(*btctl("--timeout", "20", "connect", dv.mac, timeout=25),
+                                          f"{dv.name} connected"))
+        else:
+            def go():
+                ok, m = self._res(*btctl("--agent", "NoInputNoOutput", "--timeout", "25", "pair", dv.mac,
+                                         timeout=30), "paired")
+                if not ok:
+                    return False, m + " — needs a PIN? use bluetuith"
+                btctl("trust", dv.mac)
+                return self._res(*btctl("--timeout", "20", "connect", dv.mac, timeout=25),
+                                 f"{dv.name} paired and connected")
+            self.action(f"pairing with {dv.name}…", go)
+
+    def run(self):
+        threading.Thread(target=self.poller, daemon=True).start()
+
+        def radar(y, W, t):      # a sweeping radar dish, 3 rows tall
+            import math
+            cx, cy = W // 2, y + 1
+            for k in range(24):                       # the ring
+                a = k / 24 * 2 * math.pi
+                self.put(cy + round(math.sin(a) * 1.4), cx + round(math.cos(a) * 7), "·", self.C["dim"])
+            ang = t * 5
+            for trail in range(4):                    # the beam and its fading trail
+                a = ang - trail * 0.25
+                for rr in (2, 4, 6):
+                    ch = "●" if trail == 0 and rr == 6 else "•" if trail == 0 else "∙"
+                    col = self.C["secondary"] if trail < 2 else self.C["dim"]
+                    self.put(cy + round(math.sin(a) * 1.4 * rr / 7), cx + round(math.cos(a) * rr), ch, col)
+            self.put(cy, cx, I_BT, self.C["primary"] | curses.A_BOLD)
+
+        self.intro(lambda: self.data is not None, radar, "asking bluez…")
+        while True:
+            vis = self.draw()
+            ch = self.key()
+            if ch is None:
+                continue
+            cur = vis[self.sel] if vis else None
+            d = self.data
+            if ch == curses.KEY_RESIZE:
+                self.wipe()
+            elif ch in ("\x1b", "q", "\x03"):
+                return None
+            elif ch in (curses.KEY_DOWN, "j", "\x0e"):
+                self.sel += 1
+            elif ch in (curses.KEY_UP, "k", "\x10"):
+                self.sel = max(0, self.sel - 1)
+                if self.sel == 0:
+                    self.top = 0
+            elif ch in ("\n", "\r", curses.KEY_ENTER, " ") and cur:
+                self.toggle(cur)
+            elif ch == "r":
+                self.scan()
+            elif ch == "f" and cur:
+                if self.confirm(f"forget “{cur.name}”? you'd have to pair again"):
+                    self.action(f"forgetting {cur.name}…",
+                                lambda: self._res(*btctl("remove", cur.mac), f"forgot {cur.name}"))
+            elif ch == "t" and cur:
+                new = "untrust" if cur.trusted else "trust"
+                self.action("saving…", lambda: self._res(*btctl(new, cur.mac),
+                                                         f"{cur.name} {'un' if new == 'untrust' else ''}trusted"))
+            elif ch == "p" and d and d["ok"]:
+                on = d["powered"]
+                self.action("switching bluetooth " + ("off…" if on else "on…"),
+                            lambda: self._res(*btctl("power", "off" if on else "on"),
+                                              "bluetooth " + ("off" if on else "on")))
+            elif ch == "v" and d and d["ok"]:
+                on = d["discoverable"]
+                self.action("…", lambda: self._res(*btctl("discoverable", "off" if on else "on"),
+                                                   "hidden from others" if on else "visible to others for 3 min"))
+
+
+def list_mode(_a):
+    d = gather()
+    if not d["ok"]:
+        print(d["error"], file=sys.stderr)
+        return 1
+    print(f"{d['name']}: {'on' if d['powered'] else 'off'}")
+    for x in d["devices"]:
+        st = "connected" if x.connected else "paired" if x.paired else "nearby"
+        bat = f" {x.battery}%" if x.battery is not None else ""
+        print(f"  {st:<10} {x.kind:<16} {x.name}{bat}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(K.main(App, "Bluetooth manager on top of bluetoothctl.", list_fn=list_mode))

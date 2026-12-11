@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# SUPER+N / waybar network click: open airwave (network manager) in a floating kitty window (focus it if already open).
+if hyprctl clients -j | grep -q '"class": "floating-airwave"'; then
+  exec hyprctl dispatch 'hl.dsp.focus({ window = "class:floating-airwave" })'
+fi
+export PATH="$HOME/.local/bin:$PATH"
+exec kitty --class floating-airwave -o confirm_os_window_close=0 -e "$HOME/.local/bin/airwave"

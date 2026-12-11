@@ -1,0 +1,551 @@
+#!/usr/bin/env python3
+"""
+beltline - timing belt centre distance calculator (HTD 5M and GT3 3 mm).
+
+  beltline                         the calculator (tui-float beltline opens it floating)
+  beltline --plain                 no animations
+  beltline --list -p htd5 -a 20 -b 40 --belt 70     centre distance for a 70 T belt
+  beltline --list -p gt3  -a 16 -b 36 --cd 80       belts nearest an 80 mm centre distance
+
+Two ways round: pick a belt and get the centre distance, or give the centre
+distance you want and get the nearest belts with the distance each one gives.
+Also shows ratio, pitch / outside diameters, wrap and teeth in mesh, with warnings.
+"""
+import curses
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K
+
+# pitch (mm), pitch line differential u (OD = PD - 2u), typical smallest pulley, name format
+PROFILES = {
+    "htd5": dict(label="HTD 5M", pitch=5.0, u=0.5715, min_z=14, fmt="{L:g}-5M"),
+    "gt3":  dict(label="GT3 3mm", pitch=3.0, u=0.381, min_z=12, fmt="3GT-{L:g}"),
+}
+ORDER = list(PROFILES)
+MIN_MESH = 6            # teeth in mesh on the small pulley below this = ratcheting risk
+STATE = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+                     "beltline", "state.json")
+DEFAULT = dict(profile="htd5", z1=20, z2=40, mode="belt", belt=70, cd=100.0)
+
+
+# ── the maths ───────────────────────────────────────────────────────────────
+
+def pd(z, prof):
+    """Pitch diameter: the circle the belt's pitch line wraps, z teeth of `pitch` each."""
+    return z * PROFILES[prof]["pitch"] / math.pi
+
+
+def belt_length(C, D, d):
+    """Exact open-belt pitch length for centre distance C and pitch diameters D >= d."""
+    phi = math.asin(min(1.0, (D - d) / (2 * C)))
+    return 2 * C * math.cos(phi) + math.pi * (D + d) / 2 + phi * (D - d)
+
+
+def centre_distance(L, D, d):
+    """Invert belt_length by bisection (it rises monotonically with C). None if the belt can't fit."""
+    D, d = max(D, d), min(D, d)
+    lo = max((D - d) / 2, 1e-6)
+    if belt_length(lo, D, d) > L:
+        return None
+    hi = L / 2
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        if belt_length(mid, D, d) < L:
+            lo = mid
+        else:
+            hi = mid
+    return (lo + hi) / 2
+
+
+def solve(st):
+    """Everything the screen and --list show, from the state dict."""
+    prof = PROFILES[st["profile"]]
+    p = prof["pitch"]
+    z1, z2 = st["z1"], st["z2"]
+    D1, D2 = pd(z1, st["profile"]), pd(z2, st["profile"])
+    O1, O2 = D1 - 2 * prof["u"], D2 - 2 * prof["u"]
+    big, small = max(D1, D2), min(D1, D2)
+    zs = min(z1, z2)
+    r = dict(prof=prof, D1=D1, D2=D2, O1=O1, O2=O2, ratio=z2 / z1, warn=[], cands=[])
+
+    # smallest belt whose pulleys still clear each other by 1 mm
+    c_touch = (O1 + O2) / 2 + 1.0
+    r["min_belt"] = math.ceil(belt_length(c_touch, big, small) / p)
+
+    def name(t):
+        return prof["fmt"].format(L=round(t * p, 3))
+
+    if st["mode"] == "belt":
+        teeth = st["belt"]
+    else:
+        # nearest belts around the wanted centre distance
+        want = st["cd"]
+        exact = belt_length(max(want, (big - small) / 2 + 1e-6), big, small) / p
+        base = round(exact)
+        for t in range(base - 2, base + 3):
+            if t < 1:
+                continue
+            c = centre_distance(t * p, big, small)
+            if c is not None:
+                r["cands"].append(dict(teeth=t, name=name(t), cd=c, delta=c - want,
+                                       fits=t >= r["min_belt"]))
+        best = min(r["cands"], key=lambda c: abs(c["delta"]), default=None)
+        r["exact_teeth"] = exact
+        teeth = best["teeth"] if best else base
+        r["best"] = teeth
+
+    r["teeth"] = teeth
+    r["L"] = teeth * p
+    r["name"] = name(teeth)
+    C = centre_distance(teeth * p, big, small)
+    r["C"] = C
+    if C is None:
+        r["warn"].append(("error", f"belt too short to go round these pulleys · min {r['min_belt']} T"))
+        return r
+    lo = centre_distance((teeth - 1) * p, big, small)
+    hi = centre_distance((teeth + 1) * p, big, small)
+    r["step"] = (None if lo is None else C - lo, hi - C)
+    wrap = 180 - 2 * math.degrees(math.asin((big - small) / (2 * C)))
+    r["wrap"] = wrap
+    r["mesh"] = zs * wrap / 360
+    r["gap"] = C - (O1 + O2) / 2
+    if r["gap"] < 1:
+        r["warn"].append(("error", f"pulleys hit each other · need ≥ {r['min_belt']} T belt"))
+    if r["mesh"] < MIN_MESH:
+        r["warn"].append(("yellow", f"only {r['mesh']:.1f} teeth in mesh · aim for ≥ {MIN_MESH} or it can skip"))
+    if zs < prof["min_z"]:
+        r["warn"].append(("yellow", f"{zs} T is under the usual {prof['min_z']} T minimum for {prof['label']} · shorter belt life"))
+    return r
+
+
+def summary(st, r):
+    """Plain-text result (for --list and the clipboard)."""
+    prof = r["prof"]
+    out = [f"{prof['label']} · driver {st['z1']} T · driven {st['z2']} T · ratio {r['ratio']:.3f}:1",
+           f"pitch dia {r['D1']:.2f} / {r['D2']:.2f} mm · outside dia {r['O1']:.2f} / {r['O2']:.2f} mm"]
+    if st["mode"] == "cd":
+        out.append(f"belts near {st['cd']:g} mm centre distance:")
+        for c in r["cands"]:
+            mark = "*" if c["teeth"] == r.get("best") else " "
+            bad = "" if c["fits"] else "  (pulleys too close)"
+            out.append(f" {mark} {c['name']:>10}  {c['teeth']:>4} T  C = {c['cd']:8.2f} mm  ({c['delta']:+.2f}){bad}")
+    if r["C"] is not None:
+        out.append(f"belt {r['name']} ({r['teeth']} T, {r['L']:g} mm) -> centre distance {r['C']:.2f} mm")
+        out.append(f"wrap on small pulley {r['wrap']:.1f} deg · {r['mesh']:.1f} teeth in mesh · OD gap {r['gap']:.1f} mm")
+    for _, w in r["warn"]:
+        out.append(f"! {w}")
+    return out
+
+
+def load():
+    st = dict(DEFAULT)
+    try:
+        with open(STATE) as f:
+            st.update({k: v for k, v in json.load(f).items() if k in DEFAULT})
+    except (OSError, ValueError):
+        pass
+    if st["profile"] not in PROFILES:
+        st["profile"] = "htd5"
+    return st
+
+
+def save(st):
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE, "w") as f:
+            json.dump(st, f, indent=1)
+    except OSError:
+        pass
+
+
+# ── braille drawing of the drive ────────────────────────────────────────────
+
+DOTS = ((0x01, 0x08), (0x02, 0x10), (0x04, 0x20), (0x40, 0x80))
+PRIORITY = {"pulley": 1, "spoke": 2, "belt": 3, "mark": 4}
+
+
+class Canvas:
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        self.bits = [[0] * w for _ in range(h)]
+        self.role = [[None] * w for _ in range(h)]
+
+    def dot(self, x, y, role):
+        x, y = int(round(x)), int(round(y))
+        cx, cy = x // 2, y // 4
+        if 0 <= cx < self.w and 0 <= cy < self.h and x >= 0 and y >= 0:
+            self.bits[cy][cx] |= DOTS[y % 4][x % 2]
+            old = self.role[cy][cx]
+            if old is None or PRIORITY[role] >= PRIORITY[old]:
+                self.role[cy][cx] = role
+
+    def line(self, x0, y0, x1, y1, role):
+        n = int(max(abs(x1 - x0), abs(y1 - y0))) + 1
+        for i in range(n + 1):
+            t = i / n
+            self.dot(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t, role)
+
+    def circle(self, cx, cy, r, role, a0=0.0, a1=2 * math.pi):
+        n = max(24, int(abs(a1 - a0) * r * 1.6))
+        for i in range(n + 1):
+            a = a0 + (a1 - a0) * i / n
+            self.dot(cx + r * math.cos(a), cy - r * math.sin(a), role)
+
+
+class Drive:
+    """Belt path geometry in mm: left pulley (radius r1) at 0, right (r2) at C, belt running clockwise."""
+    def __init__(self, r1, r2, C):
+        self.r1, self.r2, self.C = r1, r2, C
+        self.th = math.acos(max(-1.0, min(1.0, (r1 - r2) / C)))
+        th = self.th
+        self.seg = [C * math.sin(th), r2 * 2 * th, C * math.sin(th), r1 * (2 * math.pi - 2 * th)]
+        self.total = sum(self.seg)
+
+    def at(self, s):
+        r1, r2, C, th = self.r1, self.r2, self.C, self.th
+        s %= self.total
+        u1 = (r1 * math.cos(th), r1 * math.sin(th))
+        u2 = (C + r2 * math.cos(th), r2 * math.sin(th))
+        if s < self.seg[0]:                                   # top run, left -> right
+            t = s / self.seg[0]
+            return u1[0] + (u2[0] - u1[0]) * t, u1[1] + (u2[1] - u1[1]) * t
+        s -= self.seg[0]
+        if s < self.seg[1]:                                   # round the right pulley
+            a = th - s / r2
+            return C + r2 * math.cos(a), r2 * math.sin(a)
+        s -= self.seg[1]
+        if s < self.seg[2]:                                   # bottom run, right -> left
+            t = s / self.seg[2]
+            return u2[0] + (u1[0] - u2[0]) * t, -u2[1] - (u1[1] - u2[1]) * t
+        s -= self.seg[2]
+        a = 2 * math.pi - th - s / r1                         # round the left pulley
+        return r1 * math.cos(a), r1 * math.sin(a)
+
+
+# ── the app ─────────────────────────────────────────────────────────────────
+
+ROWS = ["profile", "z1", "z2", "mode", "value"]
+
+
+class App(K.Base):
+    NAME = "beltline"
+    REVEAL = "glitch"          # stylebook picks (2026-11-29)
+    IDLE = "glitch"
+    FONT_STYLE = "round"
+    BANNER_COLOR = "mono"
+    SPINNER = "|/-\\"
+    LOADER = "blocks"
+    SELECT = "arrow"
+    CHIPS = "trailing"
+    ENTRANCE = "flash"
+    MIN = (84, 30)
+    TICK = 40
+
+    def __init__(self, scr, plain=False, args=None):
+        super().__init__(scr, plain)
+        self.st = load()
+        apply_args(self.st, args)
+        self.sel = 1
+        self.t0 = time.time()
+        self.r = solve(self.st)
+
+    def changed(self):
+        self.r = solve(self.st)
+        save(self.st)
+
+    # ── drawing ──────────────────────────────────────────────────────────
+    def draw(self):
+        f = self.frame()
+        if not f:
+            return
+        H, W = f
+        self.banner(1, (W - self.banner_w) // 2)
+        self.center(4, "timing belt centre distance · HTD 5M · GT3", self.C["dim"])
+        top, hb = 6, 15
+        lw = 42
+        self.inputs(top, 1, hb, lw)
+        self.results(top, lw + 2, hb, W - lw - 3)
+        dy = top + hb
+        self.drawing(dy, 1, H - 2 - dy, W - 2)
+        keys = [("↑↓", "field"), ("←→", "±1"), ("[ ]", "±10"), ("⏎", "type"),
+                ("tab", "solve for"), ("x", "swap"), ("c", "copy"), ("q", "quit")]
+        self.footer(keys, H, W)
+        self.show()
+
+    def inputs(self, y, x, h, w):
+        st, r = self.st, self.r
+        self.box(y, x, h, w, self.C["primary"], "inputs")
+        val_row = (f"‹ {st['belt']} T ›", f"{r['name']} · {r['L']:g} mm") if st["mode"] == "belt" \
+            else (f"‹ {st['cd']:g} mm ›", "wanted centre distance")
+        rows = [
+            ("belt type", f"‹ {r['prof']['label']} ›", f"{r['prof']['pitch']:g} mm pitch"),
+            ("driver", f"‹ {st['z1']} T ›", f"PD {r['D1']:.2f} mm"),
+            ("driven", f"‹ {st['z2']} T ›", f"PD {r['D2']:.2f} mm"),
+            ("solve for", "‹ centre dist ›" if st["mode"] == "belt" else "‹ belt ›",
+             "from a belt" if st["mode"] == "belt" else "from a distance"),
+            ("belt" if st["mode"] == "belt" else "target", *val_row),
+        ]
+        for i, (label, val, note) in enumerate(rows):
+            yy = y + 2 + i * 2
+            on = i == self.sel
+            if not self.rowin(i):
+                continue
+            self.rowfill(yy, x + 1, w - 2, on)
+            self.rowmark(yy, x + 2, on)
+            self.put(yy, x + 4, label, self.rowattr(self.C["dim"], on))
+            self.put(yy, x + 15, val, self.rowattr(self.C["fg"] | curses.A_BOLD, on))
+            self.put(yy + 1, x + 15, note, self.C["dim"])
+        self.put(y + h - 2, x + 3, "type a number on any field to set it", self.C["dim"])
+
+    def results(self, y, x, h, w):
+        st, r = self.st, self.r
+        self.box(y, x, h, w, self.C["secondary"], "result")
+        yy, lx, vx = y + 2, x + 3, x + 22
+        P, D = self.C["primary"] | curses.A_BOLD, self.C["dim"]
+        if st["mode"] == "cd":
+            self.put(yy, lx, f"belts near {st['cd']:g} mm", self.C["secondary"] | curses.A_BOLD)
+            yy += 1
+            for c in r["cands"]:
+                best = c["teeth"] == r.get("best")
+                a = (P if best else self.C["fg"]) if c["fits"] else self.C["error"]
+                self.put(yy, lx, "▸" if best else " ", P)
+                self.put(yy, lx + 2, f"{c['name']:>10}  {c['teeth']:>4} T   C {c['cd']:8.2f} mm", a)
+                self.put(yy, lx + 39, f"{c['delta']:+7.2f}", self.C["green"] if abs(c["delta"]) < 0.5 else D)
+                yy += 1
+            yy += 1
+        else:
+            if r["C"] is not None:
+                self.put(yy, lx, "centre distance", D)
+                self.put(yy, vx, f"{r['C']:.2f} mm", P)
+                st_lo, st_hi = r["step"]
+                lo = f"−{st_lo:.2f}" if st_lo else "—"
+                self.put(yy + 1, vx, f"1 tooth shorter {lo} · longer +{st_hi:.2f}", D)
+            yy += 3
+        fg = self.C["fg"]
+        lines = [
+            ("belt", f"{r['name']} · {r['teeth']} T · {r['L']:g} mm"),
+            ("ratio", f"{r['ratio']:.3f} : 1   (driven at {1 / r['ratio']:.3f}× speed)"),
+            ("pitch Ø", f"{r['D1']:.2f} / {r['D2']:.2f} mm"),
+            ("outside Ø", f"{r['O1']:.2f} / {r['O2']:.2f} mm"),
+        ]
+        if r["C"] is not None:
+            lines.append(("small pulley", f"{r['wrap']:.1f}° wrap · {r['mesh']:.1f} teeth in mesh"))
+            lines.append(("pulley gap", f"{r['gap']:.1f} mm between outsides"))
+        for label, val in lines:
+            if yy >= y + h - 1:
+                break
+            self.put(yy, lx, label, D)
+            self.put(yy, vx, val, fg)
+            yy += 1
+        for col, text in r["warn"]:
+            if yy >= y + h - 1:
+                break
+            self.put(yy, lx, "! " + text, self.C.get(col, fg) | curses.A_BOLD)
+            yy += 1
+
+    def drawing(self, y, x, h, w):
+        r, st = self.r, self.st
+        self.box(y, x, h, w, self.C["tertiary"], "layout · to scale")
+        if r["C"] is None or h < 5:
+            self.center(y + h // 2, "no layout · belt doesn't fit", self.C["error"], x, w)
+            return
+        cw, ch = w - 4, h - 2
+        cv = Canvas(cw, ch)
+        r1, r2, C = r["D1"] / 2, r["D2"] / 2, r["C"]
+        span_x, span_y = C + r1 + r2, 2 * max(r1, r2)
+        s = min((cw * 2 - 4) / span_x, (ch * 4 - 4) / span_y)
+        ox = (cw * 2 - span_x * s) / 2 + r1 * s
+        oy = ch * 2
+        drv = Drive(r1, r2, C)
+        moving = not self.plain
+        run = (time.time() - self.t0) * 40 if moving else 0.0          # mm of belt travel
+        # pulleys (outside circle) + rotating spokes
+        for cx_mm, rr, od in ((0.0, r1, r["O1"] / 2), (C, r2, r["O2"] / 2)):
+            px, rp = ox + cx_mm * s, max(1.0, od * s - 1.5)
+            cv.circle(px, oy, rp, "pulley")
+            cv.circle(px, oy, max(1.0, rp * 0.18), "pulley")
+            ang = -run / rr
+            for k in range(3):
+                a = ang + k * 2 * math.pi / 3
+                cv.line(px + rp * 0.18 * math.cos(a), oy - rp * 0.18 * math.sin(a),
+                        px + rp * 0.85 * math.cos(a), oy - rp * 0.85 * math.sin(a), "spoke")
+        # belt path, then marks that travel along it
+        n = max(60, int(drv.total * s * 1.3))
+        for i in range(n):
+            bx, by = drv.at(drv.total * i / n)
+            cv.dot(ox + bx * s, oy - by * s, "belt")
+        p = r["prof"]["pitch"]
+        every = max(1, math.ceil(8 / (p * s)))                   # teeth between marks, ≥ 8 px apart
+        step = every * p
+        for k in range(int(drv.total // step)):
+            bx, by = drv.at(k * step + run)
+            for ddx in (0, 1):
+                for ddy in (0, 1):
+                    cv.dot(ox + bx * s + ddx, oy - by * s + ddy, "mark")
+        colour = {"pulley": self.C["primary"], "spoke": self.C["dim"],
+                  "belt": self.C["secondary"], "mark": self.C["tertiary"] | curses.A_BOLD}
+        for row in range(ch):
+            for col in range(cw):
+                b = cv.bits[row][col]
+                if b:
+                    self.put(y + 1 + row, x + 2 + col, chr(0x2800 + b), colour[cv.role[row][col]])
+        # dimension line under the drive
+        self.center(y + h - 1, f" centre distance {C:.2f} mm ", self.C["fg"] | curses.A_BOLD, x, w)
+        self.put(y + 1, x + 3, f"driver {st['z1']} T", self.C["dim"])
+        tag = f"driven {st['z2']} T"
+        self.put(y + 1, x + w - 3 - len(tag), tag, self.C["dim"])
+
+    # ── input ────────────────────────────────────────────────────────────
+    def nudge(self, d):
+        st, row = self.st, ROWS[self.sel]
+        if row == "profile":
+            i = (ORDER.index(st["profile"]) + (1 if d > 0 else -1)) % len(ORDER)
+            self.switch_profile(ORDER[i])
+        elif row in ("z1", "z2"):
+            st[row] = max(8, min(400, st[row] + d))
+        elif row == "mode":
+            self.toggle_mode()
+        elif st["mode"] == "belt":
+            st["belt"] = max(10, min(4000, st["belt"] + d))
+        else:
+            st["cd"] = max(1.0, round(st["cd"] + d, 3))
+        self.changed()
+
+    def switch_profile(self, prof):
+        """Keep the belt length roughly the same in mm when changing pitch."""
+        old = PROFILES[self.st["profile"]]["pitch"]
+        self.st["profile"] = prof
+        self.st["belt"] = max(10, round(self.st["belt"] * old / PROFILES[prof]["pitch"]))
+
+    def toggle_mode(self):
+        st, r = self.st, self.r
+        if st["mode"] == "belt":
+            st["mode"] = "cd"
+            if r["C"] is not None:
+                st["cd"] = round(r["C"], 1)
+        else:
+            st["mode"] = "belt"
+            st["belt"] = r["teeth"]
+
+    def type_value(self, first=""):
+        row = ROWS[self.sel]
+        if row in ("profile", "mode"):
+            return
+        st = self.st
+        label = {"z1": "driver pulley teeth", "z2": "driven pulley teeth",
+                 "value": "belt teeth (or a length like 350mm)" if st["mode"] == "belt"
+                 else "wanted centre distance, mm"}[row]
+        text = self.ask("set value", label, initial=first)
+        if not text:
+            return
+        try:
+            t = text.strip().lower()
+            if row == "value" and st["mode"] == "belt":
+                if t.endswith("mm"):
+                    v = round(float(t[:-2]) / PROFILES[st["profile"]]["pitch"])
+                else:
+                    v = int(float(t))
+                st["belt"] = max(10, min(4000, v))
+            elif row == "value":
+                st["cd"] = max(1.0, float(t.rstrip("m")))
+            else:
+                st[row] = max(8, min(400, int(float(t))))
+        except ValueError:
+            self.say(f"not a number: {text}", "error")
+            return
+        self.changed()
+
+    def copy(self):
+        text = "\n".join(summary(self.st, self.r))
+        if shutil.which("wl-copy"):
+            subprocess.run(["wl-copy"], input=text.encode(), check=False)
+            self.say("copied the result")
+        else:
+            self.say("wl-copy not found", "error")
+
+    def run(self):
+        self.intro(text="meshing teeth…")
+        while True:
+            self.draw()
+            ch = self.key()
+            if ch is None or ch == curses.KEY_RESIZE:
+                continue
+            if ch in ("q", "\x1b", "\x03"):
+                save(self.st)
+                return 0
+            if ch in (curses.KEY_UP, "k"):
+                self.sel = (self.sel - 1) % len(ROWS)
+            elif ch in (curses.KEY_DOWN, "j"):
+                self.sel = (self.sel + 1) % len(ROWS)
+            elif ch in (curses.KEY_LEFT, "h", "-"):
+                self.nudge(-1)
+            elif ch in (curses.KEY_RIGHT, "l", "+", "="):
+                self.nudge(1)
+            elif ch in ("[", curses.KEY_NPAGE):
+                self.nudge(-10)
+            elif ch in ("]", curses.KEY_PPAGE):
+                self.nudge(10)
+            elif ch in ("\t", "m"):
+                self.toggle_mode()
+                self.changed()
+            elif ch == "p":
+                i = (ORDER.index(self.st["profile"]) + 1) % len(ORDER)
+                self.switch_profile(ORDER[i])
+                self.changed()
+            elif ch == "x":
+                self.st["z1"], self.st["z2"] = self.st["z2"], self.st["z1"]
+                self.changed()
+            elif ch == "c":
+                self.copy()
+            elif ch in ("\n", "\r", curses.KEY_ENTER):
+                if ROWS[self.sel] == "mode":
+                    self.toggle_mode()
+                    self.changed()
+                elif ROWS[self.sel] == "profile":
+                    self.nudge(1)
+                else:
+                    self.type_value()
+            elif isinstance(ch, str) and (ch.isdigit() or ch == "."):
+                self.type_value(ch)
+
+
+def apply_args(st, a):
+    if a is None:
+        return
+    if a.profile:
+        st["profile"] = a.profile
+    if a.driver:
+        st["z1"] = a.driver
+    if a.driven:
+        st["z2"] = a.driven
+    if a.belt:
+        st["mode"], st["belt"] = "belt", a.belt
+    if a.cd:
+        st["mode"], st["cd"] = "cd", a.cd
+
+
+def extra_args(ap):
+    ap.add_argument("-p", "--profile", choices=ORDER, help="belt type")
+    ap.add_argument("-a", "--driver", type=int, help="driver pulley teeth")
+    ap.add_argument("-b", "--driven", type=int, help="driven pulley teeth")
+    ap.add_argument("--belt", type=int, help="belt teeth -> centre distance")
+    ap.add_argument("--cd", type=float, help="wanted centre distance (mm) -> nearest belts")
+
+
+def list_out(a):
+    st = load()
+    apply_args(st, a)
+    print("\n".join(summary(st, solve(st))))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(K.main(App, "Timing belt centre distance calculator (HTD 5M, GT3).",
+                    list_fn=list_out, extra_args=extra_args))

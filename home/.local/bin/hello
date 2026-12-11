@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""hello - terminal greeting: the hostname as a banner that glitches in, plus uptime/kernel/theme.
+
+Runs from ~/.bashrc once per kitty window. Same look as the menus (stylebook picks:
+round font, mono accent, glitch entrance). GREETING=text overrides the banner,
+--plain (or NO_COLOR) skips the animation.
+"""
+import os
+import platform
+import random
+import shutil
+import socket
+import sys
+import time
+
+sys.path.insert(0, os.path.expanduser("~/.local/lib/python"))
+import tui_kit as K  # noqa: E402
+import theme_tui  # noqa: E402
+
+FONT = "round"
+NOISE = K.NOISE
+FRAMES, FRAME_S = 10, 0.035
+LOGO = [                                          # the arch, 3 rows to match the banner
+    "  ▟▙  ",
+    " ▟██▙ ",
+    "▟▛  ▜▙",
+]
+LOGO_W = max(len(l) for l in LOGO)
+
+
+def rgb(h, bold=False):
+    c = theme_tui.hex_rgb(h)
+    if not c:
+        return "\033[1m" if bold else ""
+    return ("\033[1m" if bold else "") + "\033[38;2;%d;%d;%dm" % c
+
+
+def uptime():
+    try:
+        s = int(float(open("/proc/uptime").read().split()[0]))
+    except OSError:
+        return "?"
+    d, h, m = s // 86400, s % 86400 // 3600, s % 3600 // 60
+    return (f"{d}d " if d else "") + (f"{h}h " if h or d else "") + f"{m}m"
+
+
+def theme_name():
+    try:
+        first = open(theme_tui.CONF).readline()
+        if 'from the "' in first:
+            return first.split('from the "')[1].split('"')[0]
+    except OSError:
+        pass
+    return "wallpaper colours"
+
+
+def main():
+    plain = "--plain" in sys.argv or bool(os.environ.get("NO_COLOR")) or not sys.stdout.isatty()
+    conf = theme_tui.read_conf()
+    P = rgb(conf.get("primary"), True)
+    ACC = [rgb(conf.get(k), True) for k in ("primary", "secondary", "tertiary")]
+    FG = rgb(conf.get("foreground"), True)
+    DIM = rgb(conf.get("fg_dim"))
+    R = "\033[0m"
+
+    text = os.environ.get("GREETING") or socket.gethostname().split(".")[0]
+    rows = K.banner_lines(text, FONT)
+    bw = K.swidth(rows[0])
+    cols = shutil.get_terminal_size((80, 24)).columns
+    if cols < bw + 4:
+        return
+    info = [f"{FG}{os.environ.get('USER', '')}@{socket.gethostname().split('.')[0]}{R}",
+            f"{DIM}up {uptime()} · linux {platform.release()}{R}",
+            f"{DIM}{theme_name()} · {time.strftime('%a %d %b %H:%M')}{R}"]
+    logo = LOGO if cols >= 3 + LOGO_W + 2 + bw + 4 else []
+    lx = 3                                        # logo column
+    bx = lx + LOGO_W + 2 if logo else 3           # banner column
+    H = 3
+    top = 0
+    M = bx + bw + 8                               # room for the glitch to spill
+    show_info = cols >= bx + bw + 2 + 36
+
+    def render(p):
+        k = round((1 - p) * 6)
+        grid = [[" "] * M for _ in range(H)]
+
+        def draw(y, x0, line, col, off):
+            for c, ch in enumerate(line):
+                if ch == " ":
+                    continue
+                x = x0 + c + off
+                if not 0 <= x < M:
+                    continue
+                if p < 1 and random.random() < (1 - p) * 0.5:
+                    grid[y][x] = random.choice(ACC) + random.choice(NOISE) + R
+                else:
+                    grid[y][x] = col + ch + R
+
+        for r, line in enumerate(logo):
+            draw(r, lx, line, P, random.randint(-k, k) if k else 0)
+        for r, line in enumerate(rows):
+            draw(top + r, bx, line, P, random.randint(-k, k) if k else 0)
+        out = ["".join(g) for g in grid]
+        if show_info:
+            for i, t in enumerate(info):
+                if p >= 0.6 or random.random() < p:   # details flicker on near the end
+                    out[i] = "".join(grid[i][:bx + bw]) + "  " + t
+        return "\n".join(l.rstrip() + "\033[K" for l in out)
+
+    if plain:
+        print("\n" + render(1.0) + "\n")
+        return
+    sys.stdout.write("\033[?25l\n")
+    try:
+        for f in range(FRAMES):
+            sys.stdout.write(render(f / (FRAMES - 1)))
+            sys.stdout.flush()
+            if f < FRAMES - 1:
+                time.sleep(FRAME_S)
+                sys.stdout.write(f"\r\033[{H - 1}A")
+        sys.stdout.write("\n\n")
+    finally:
+        sys.stdout.write("\033[?25h")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.stdout.write("\033[?25h\n")

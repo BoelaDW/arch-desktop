@@ -8,7 +8,7 @@
     "margin-right": 10,
 
     "modules-left": ["hyprland/workspaces", "hyprland/window"],
-    "modules-center": ["clock"],
+    "modules-center": ["clock", "custom/skywatch"],
     "modules-right": ["custom/cpu-spark", "custom/mem-spark", "custom/temp-spark", "disk", "pulseaudio", "network", "bluetooth", "custom/claude-usage", "custom/crackhead", "tray"],
 
     "hyprland/workspaces": {
@@ -29,6 +29,14 @@
         "tooltip-format": "<big>{:%Y %B}</big>\n<tt><small>{calendar}</small></tt>"
     },
 
+    "custom/skywatch": {
+        "exec": "~/.local/bin/skywatch --bar",
+        "return-type": "json",
+        "interval": 600,
+        "tooltip": true,
+        "on-click": "~/.local/bin/tui-float skywatch"
+    },
+
     "pulseaudio": {
         "format": "{icon} {volume}%",
         "format-muted": "婢 muted",
@@ -43,7 +51,7 @@
         "format-ethernet": " connected",
         "format-disconnected": "睊 offline",
         "tooltip-format": "{ifname}: {ipaddr}",
-        "on-click": "kitty --class floating-nmtui -e nmtui"
+        "on-click": "~/.local/bin/airwave-launch"
     },
 
     "custom/cpu-spark": {
@@ -81,8 +89,8 @@
         "format": " {status}",
         "format-connected": " {device_alias}",
         "format-off": " off",
-        "on-click": "blueman-manager",
-        "on-click-right": "kitty --class floating-bluetuith -e bluetuith"
+        "on-click": "~/.local/bin/tui-float bluewave",
+        "on-click-right": "blueman-manager"
     },
 
     "custom/claude-usage": {
